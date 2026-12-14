@@ -13,7 +13,8 @@ Macで再生されるすべての音声に、ΔΣ変調による音響処理を�
 - DoP出力中もキーボードの音量キーで音量調節可能
 
 リポジトリ：https://github.com/QOOtheSKYWALKER/LilinMac
-紹介ページ：[index.html](index.html)（GitHub Pagesでも公開予定）
+
+紹介ページ：[index.html](https://qootheskywalker.github.io/LilinMac/)
 
 ## インストール
 
