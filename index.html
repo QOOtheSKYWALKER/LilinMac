@@ -1,0 +1,91 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LilinMac — Macの音声をDSDに変換する</title>
+<style>
+body { font-family: -apple-system, "Hiragino Sans", sans-serif;
+       margin: 0; background: #111; color: #eee; line-height: 1.8; }
+main { max-width: 760px; margin: 0 auto; padding: 48px 20px 80px; }
+h1 { font-size: 2.2em; margin-bottom: 0.2em; }
+.sub { color: #aaa; margin-top: 0; }
+h2 { margin-top: 2em; border-bottom: 1px solid #333; padding-bottom: 0.3em; }
+img { max-width: 420px; width: 100%; display: block; margin: 24px auto;
+      border-radius: 16px; }
+code { background: #222; padding: 2px 6px; border-radius: 4px; }
+pre { background: #1a1a1a; padding: 16px; border-radius: 8px; overflow-x: auto; }
+.accent { color: #8a7cf5; }
+a { color: #8a7cf5; }
+</style>
+</head>
+<body>
+<main>
+<h1>Lilin<span class="accent">Mac</span></h1>
+<p class="sub">Macの音声をDSDに変換する</p>
+
+<p>Macで再生されるすべての音声に、ΔΣ変調による音響処理を適用する
+メニューバー常駐アプリです。DSD対応DACへはDoP（DSD over PCM）で
+出力できます。音楽アプリもブラウザも、システム全体の音が対象です。</p>
+
+<img src="assets/menu.png" alt="LilinMacのメニュー">
+
+<h2>特徴</h2>
+<ul>
+<li>システム音声全体をProcess Tapでキャプチャし、5段ΔΣ変調で処理</li>
+<li>PCM出力：ΔΣ処理後の音声を通常のデバイスへ再生</li>
+<li>DoP出力：変調器のビットストリームをそのままDSD対応DACへ送信
+（DSD64 / DSD128 / DSD256）</li>
+<li>AGC（オートゲインコントロール）とエキサイター搭載</li>
+<li>音量・ミュート・出力デバイス選択をメニューから操作可能</li>
+<li>DoP出力中もキーボードの音量キーで音量調節可能</li>
+</ul>
+
+<h2>インストール</h2>
+<h3>ビルド済みアプリを使う場合</h3>
+<ol>
+<li><a href="https://github.com/QOOtheSKYWALKER/LilinMac">リポジトリ</a>の「Code」→「Download ZIP」からダウンロードして展開します</li>
+<li>中の <code>LilinMac.app</code> をアプリケーションフォルダへ移動して開きます</li>
+<li>署名・公証されていないアプリのため、macOS 15以降ではそのままでは
+開けません。警告を閉じたあと、システム設定→「プライバシーと
+セキュリティ」下部の「このまま開く」を選んでください
+（macOS 14では右クリック→「開く」でも開けます）</li>
+<li>Lilinをオンにすると「システムオーディオを収録するためのアクセス権」を
+求められます。「許可」を選んでください</li>
+</ol>
+<img src="assets/permission-dialog.png" alt="初回起動時の許可ダイアログ">
+<p>音声を録音・保存することはありません。処理して再生するだけです。
+macOS 14.2以降が必要です。</p>
+
+<h3>ソースからビルドする場合</h3>
+<p>Command Line Tools があればビルドできます（Xcode不要）。
+macOS 14.2以降が必要です。</p>
+<pre>./build_app.sh</pre>
+
+<h2>使い方</h2>
+<p>メニューバーの音符アイコンをクリックするとメニューが開きます。
+状態は「オフ → PCM → DoP」の3段で管理され、終了時の状態を
+次回起動時に復元します。</p>
+<ul>
+<li><strong>Lilin</strong>：音響処理のオン／オフ</li>
+<li><strong>DSD出力（DoP）</strong>：DSD対応DACへのDoP出力</li>
+<li><strong>音量 / ミュート</strong>：段に応じて変調器またはデバイスを操作</li>
+<li><strong>サウンド出力</strong>：デバイスとレートの選択</li>
+<li><strong>エキサイター</strong>：高域に倍音を付加し、音の輪郭や空気感を強調します（オフ／標準／強）</li>
+<li><strong>AGC</strong>：音量の自動調整。標準は圧縮された音源のダイナミクスを広げる方向、レベリングは曲ごとの音量差を揃える方向に働きます（オフ／標準／レベリング）</li>
+</ul>
+
+<h2>注意事項</h2>
+<ul>
+<li>DoP出力にはDoP対応のUSB DACが必要です
+（例：FiiO KA11で動作確認、DSD128まで）</li>
+<li>スリープ復帰直後はUSB DACの再認識に時間がかかる場合があります。
+DoPへ戻れないときはメニューの「アプリを再度開く」をお試しください</li>
+<li>音量の安全のため、出力切り替え時は一時的に無音になります</li>
+</ul>
+<h2>連絡先</h2>
+<p>X: <a href="https://x.com/QOOtheSKYWALKER">@QOOtheSKYWALKER</a></p>
+<p>ライセンス：<a href="LICENSE">The Unlicense</a>（パブリックドメイン）</p>
+</main>
+</body>
+</html>
