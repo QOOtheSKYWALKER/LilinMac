@@ -14,7 +14,7 @@ Macで再生されるすべての音声に、ΔΣ変調による音響処理を�
 
 リポジトリ：https://github.com/QOOtheSKYWALKER/LilinMac
 
-紹介ページ：[index.html](https://qootheskywalker.github.io/LilinMac/)
+紹介ページ：https://qootheskywalker.github.io/LilinMac
 
 ## インストール
 
