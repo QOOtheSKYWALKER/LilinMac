@@ -1,6 +1,6 @@
 // LilinDSP.swift — current Lilin engine (5-stage ΔΣ, hard clamp,
-// W5=0.24; lilin_dsp.c + lilin_glue_mac.c, same engine as player v10 /
-// extension v5) in the audio path.
+// W5=0.24; lilin_dsp.c + lilin_glue_mac.c, the unified core shared
+// with player/extension v15 since v0.4.55) in the audio path.
 // Blocks are 128 frames, mirroring the browser worklet:
 //   - oversample selectable ×64 / ×128 / ×256 (engine re-init)
 //   - exciter オフ / 0.1 / 0.2 and AGC オフ / 標準 / レベリング,
@@ -13,6 +13,12 @@
 import Foundation
 
 final class LilinDSP {
+    // Block size / buffer layout come from lilin_dsp.h
+    // (the bridging header), the same constants the C
+    // core and glue use -- no Swift-side copies of the
+    // offsets or sizes (v0.4.64, judgement item 5).
+    static let blockFrames = Int(LILIN_BLOCK_FRAMES)
+    private static let channelBytes = Int(LILIN_BLOCK_CHANNEL_BYTES)
     private(set) var sleeping = false
     // PCM safety-gain target (v0.4.12): while it is below unity
     // (compensation or a silent hold), the silence-sleep
@@ -22,10 +28,10 @@ final class LilinDSP {
     private var silenceBlocks = 0
     private let silenceLimit: Int
     private let mem: UnsafeMutablePointer<UInt8>
-    private var inL = [Float](repeating: 0, count: 128)
-    private var inR = [Float](repeating: 0, count: 128)
-    private var outL = [Float](repeating: 0, count: 128)
-    private var outR = [Float](repeating: 0, count: 128)
+    private var inL = [Float](repeating: 0, count: LilinDSP.blockFrames)
+    private var inR = [Float](repeating: 0, count: LilinDSP.blockFrames)
+    private var outL = [Float](repeating: 0, count: LilinDSP.blockFrames)
+    private var outR = [Float](repeating: 0, count: LilinDSP.blockFrames)
     // DoP: 128 input frames at 88.2 kHz -> 256 / 512 / 1024 DoP
     // frames for DSD64 / 128 / 256 (actual OSR 32 / 64 / 128).
     private var dopOut = [Int32](repeating: 0, count: 1024 * 2)
@@ -35,7 +41,7 @@ final class LilinDSP {
         lilin_mac_init(Int32(oversample), Float(sampleRate))
         lilin_mac_set_excite(excite)
         lilin_mac_set_agc_mode(Int32(agcMode))
-        silenceLimit = Int((sampleRate / 128.0 * 3.0).rounded(.up))
+        silenceLimit = Int((sampleRate / Double(LilinDSP.blockFrames) * 3.0).rounded(.up))
         lilinLog("DSP init: 5-stage oversample=×\(oversample) rate=\(sampleRate) excite=\(excite) agcMode=\(agcMode) silenceLimit=\(silenceLimit) blocks")
     }
 
@@ -87,7 +93,7 @@ final class LilinDSP {
     // input/output: interleaved stereo, exactly 128 frames (256 floats)
     func processBlock(input: UnsafePointer<Float>, output: UnsafeMutablePointer<Float>) {
         var peak: Float = 0
-        for i in 0..<256 {
+        for i in 0..<(LilinDSP.blockFrames * 2) {
             let a = abs(input[i])
             if a > peak { peak = a }
         }
@@ -98,7 +104,7 @@ final class LilinDSP {
                     sleeping = true
                     lilinLog("DSP sleep (silence)")
                 }
-                memcpy(output, input, 256 * MemoryLayout<Float>.size)
+                memcpy(output, input, LilinDSP.blockFrames * 2 * MemoryLayout<Float>.size)
                 return
             }
         } else {
@@ -116,16 +122,16 @@ final class LilinDSP {
             silenceBlocks = 0
             lilinLog("DSP wake (PCM safety gain below unity)")
         }
-        for i in 0..<128 {
+        for i in 0..<LilinDSP.blockFrames {
             inL[i] = input[i * 2]
             inR[i] = input[i * 2 + 1]
         }
-        _ = inL.withUnsafeBufferPointer { p in memcpy(mem + 8192, p.baseAddress, 512) }
-        _ = inR.withUnsafeBufferPointer { p in memcpy(mem + 8704, p.baseAddress, 512) }
-        lilin_mac_process(128)
-        _ = outL.withUnsafeMutableBufferPointer { p in memcpy(p.baseAddress, mem + 9216, 512) }
-        _ = outR.withUnsafeMutableBufferPointer { p in memcpy(p.baseAddress, mem + 9728, 512) }
-        for i in 0..<128 {
+        _ = inL.withUnsafeBufferPointer { p in memcpy(mem + Int(LILIN_INPUT_L), p.baseAddress, LilinDSP.channelBytes) }
+        _ = inR.withUnsafeBufferPointer { p in memcpy(mem + Int(LILIN_INPUT_R), p.baseAddress, LilinDSP.channelBytes) }
+        lilin_mac_process(Int32(LilinDSP.blockFrames))
+        _ = outL.withUnsafeMutableBufferPointer { p in memcpy(p.baseAddress, mem + Int(LILIN_OUTPUT_L), LilinDSP.channelBytes) }
+        _ = outR.withUnsafeMutableBufferPointer { p in memcpy(p.baseAddress, mem + Int(LILIN_OUTPUT_R), LilinDSP.channelBytes) }
+        for i in 0..<LilinDSP.blockFrames {
             output[i * 2] = outL[i]
             output[i * 2 + 1] = outR[i]
         }
@@ -145,14 +151,14 @@ final class LilinDSP {
                          output: UnsafeMutablePointer<Int32>) -> Int {
         if sleeping { sleeping = false }
         silenceBlocks = 0
-        for i in 0..<128 {
+        for i in 0..<LilinDSP.blockFrames {
             inL[i] = input[i * 2]
             inR[i] = input[i * 2 + 1]
         }
-        _ = inL.withUnsafeBufferPointer { p in memcpy(mem + 8192, p.baseAddress, 512) }
-        _ = inR.withUnsafeBufferPointer { p in memcpy(mem + 8704, p.baseAddress, 512) }
+        _ = inL.withUnsafeBufferPointer { p in memcpy(mem + Int(LILIN_INPUT_L), p.baseAddress, LilinDSP.channelBytes) }
+        _ = inR.withUnsafeBufferPointer { p in memcpy(mem + Int(LILIN_INPUT_R), p.baseAddress, LilinDSP.channelBytes) }
         let frames = dopOut.withUnsafeMutableBufferPointer { p in
-            lilin_mac_process_dop(128, p.baseAddress, 1024)
+            lilin_mac_process_dop(Int32(LilinDSP.blockFrames), p.baseAddress, 1024)
         }
         let n = Int(frames)
         if n > 0 {

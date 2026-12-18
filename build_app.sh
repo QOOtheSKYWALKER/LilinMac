@@ -10,9 +10,15 @@ set -e
 cd "$(dirname "$0")"
 SDK="$(xcrun --sdk macosx --show-sdk-path)"
 echo "Using SDK: $SDK"
-clang -O3 -ffp-contract=off -c Sources/LilinDSP/lilin_dsp.c -o lilin_dsp.o
-clang -O3 -ffp-contract=off -c Sources/LilinDSP/lilin_glue_mac.c -o lilin_glue_mac.o
-swiftc -O -sdk "$SDK" \
+# Deployment target: macOS 14.2 (Process Tap requirement), pinned
+# explicitly so the build does not inherit the build Mac's OS
+# version. Single architecture: the build machine's (uname -m).
+ARCH="$(uname -m)"
+clang -O3 -ffp-contract=off -arch "$ARCH" -mmacosx-version-min=14.2 \
+    -c Sources/LilinDSP/lilin_dsp.c -o lilin_dsp.o
+clang -O3 -ffp-contract=off -arch "$ARCH" -mmacosx-version-min=14.2 \
+    -c Sources/LilinDSP/lilin_glue_mac.c -o lilin_glue_mac.o
+swiftc -O -sdk "$SDK" -target "$ARCH-apple-macosx14.2" \
     -framework AppKit \
     -framework CoreAudio -framework AudioToolbox \
     -import-objc-header Sources/LilinDSP/lilin_dsp.h \
@@ -41,6 +47,9 @@ else
 fi
 # Ad-hoc signature so macOS will run it locally and show the audio
 # capture permission prompt properly
-codesign --force --deep --sign - "$APP" 2>/dev/null || true
+if ! codesign --force --deep --sign - "$APP"; then
+    echo "WARNING: codesign failed; the app is unsigned and the" >&2
+    echo "audio capture permission prompt may not appear properly." >&2
+fi
 echo "Built: $(pwd)/$APP"
 echo "Run with:  open \"$APP\"   (or double-click it in Finder)"

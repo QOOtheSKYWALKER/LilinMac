@@ -9,19 +9,21 @@
     <key>CFBundleIdentifier</key>
     <string>com.qoo.lilinmac</string>
     <key>CFBundleVersion</key>
-    <string>0.4.54</string>
+    <string>0.4.69</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.4.54</string>
+    <string>0.4.69</string>
     <key>CFBundleExecutable</key>
     <string>LilinMac</string>
     <key>CFBundleIconFile</key>
     <string>AppIcon</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
-    <key>LSUIElement</key>
-    <true/>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.2</string>
+    <key>LSUIElement</key>
+    <true/>
     <key>NSAudioCaptureUsageDescription</key>
     <string>LilinMac はシステム音声に音響処理を適用して再生するために、Process Tapによるオーディオキャプチャを使用します。音声を録音・保存することはありません。</string>
     <key>NSMicrophoneUsageDescription</key>

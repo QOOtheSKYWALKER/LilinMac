@@ -24,7 +24,7 @@ final class TapSession {
     // device. The private aggregate is explicitly set to this rate
     // (see below) so the tap mix is delivered at that rate and the
     // pipeline runs there. Pass 0 if unknown.
-    static func create(targetRate: Double) -> (session: TapSession?, error: String?) {
+    static func create(targetRate: Double) -> (session: TapSession?, error: StartError?) {
         // Our own process object, to exclude from the tap (feedback guard)
         var pid = getpid()
         var procAddr = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyTranslatePIDToProcessObject,
@@ -35,7 +35,7 @@ final class TapSession {
                                             UInt32(MemoryLayout<pid_t>.size), &pid, &sz, &procObj)
         lilinLog("tap: translate own PID \(pid) -> process object \(procObj): OSStatus \(st)")
         if st != noErr || procObj == 0 {
-            return (nil, "自プロセスの特定に失敗しました [OSStatus \(st)]")
+            return (nil, StartError("自プロセスの特定に失敗しました [OSStatus \(st)]", osStatus: st))
         }
 
         let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [procObj])
@@ -48,7 +48,7 @@ final class TapSession {
         st = AudioHardwareCreateProcessTap(desc, &tapID)
         lilinLog("tap: AudioHardwareCreateProcessTap -> tap \(tapID): OSStatus \(st)")
         if st != noErr || tapID == 0 {
-            return (nil, "Process Tapの作成に失敗しました [OSStatus \(st)]（許可ダイアログやシステム設定を確認してください）")
+            return (nil, StartError("Process Tapの作成に失敗しました [OSStatus \(st)]（許可ダイアログやシステム設定を確認してください）", osStatus: st))
         }
 
         // Tap UID + format
@@ -62,7 +62,7 @@ final class TapSession {
         lilinLog("tap: UID query: OSStatus \(st) uid=\(tapUID as String)")
         if st != noErr {
             AudioHardwareDestroyProcessTap(tapID)
-            return (nil, "Tap UIDの取得に失敗しました [OSStatus \(st)]")
+            return (nil, StartError("Tap UIDの取得に失敗しました [OSStatus \(st)]", osStatus: st))
         }
 
         var fmtAddr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat,
@@ -73,13 +73,16 @@ final class TapSession {
         lilinLog("tap: format rate=\(asbd.mSampleRate) ch=\(asbd.mChannelsPerFrame) flags=\(asbd.mFormatFlags) bits=\(asbd.mBitsPerChannel): OSStatus \(st)")
         if st != noErr || asbd.mSampleRate <= 0 {
             AudioHardwareDestroyProcessTap(tapID)
-            return (nil, "Tapフォーマットの取得に失敗しました [OSStatus \(st)]")
+            return (nil, StartError("Tapフォーマットの取得に失敗しました [OSStatus \(st)]", osStatus: st))
         }
 
-        // Private aggregate device wrapping the tap. The UID must be
-        // unique per session (v0.4.17): during a pipeline transition
-        // a second "guard" tap session overlaps the main one, and
-        // two aggregates cannot share a UID.
+        // Private aggregate device wrapping the tap. The UID is
+        // unique per session (v0.4.17): a previous session's
+        // aggregate may still be tearing down when the next one
+        // is created during a pipeline transition, and two
+        // aggregates cannot share a UID. (The overlapping second
+        // "guard" tap of v0.4.17 was removed in v0.4.19; the
+        // bystander-device mute guard replaced it.)
         let aggUID = "com.qoo.lilinmac.tapagg.\(pid).\(UUID().uuidString)"
         let aggDesc: [String: Any] = [
             kAudioAggregateDeviceNameKey as String: "LilinTapAggregate",
@@ -95,7 +98,7 @@ final class TapSession {
         lilinLog("tap: AudioHardwareCreateAggregateDevice -> \(aggID): OSStatus \(st)")
         if st != noErr || aggID == 0 {
             AudioHardwareDestroyProcessTap(tapID)
-            return (nil, "集約デバイスの作成に失敗しました [OSStatus \(st)]")
+            return (nil, StartError("集約デバイスの作成に失敗しました [OSStatus \(st)]", osStatus: st))
         }
 
         // The tap's declared format rate is not reliable: it commonly

@@ -1,4 +1,4 @@
-// PassthroughEngine.swift — raw-AudioUnit passthrough (see Passthrough.swift)
+// PassthroughEngine.swift — raw-AudioUnit passthrough
 import Foundation
 import CoreAudio
 import AudioToolbox
@@ -13,6 +13,21 @@ import AudioToolbox
 enum OutputMode: Int {
     case pcm = 0
     case dop = 1
+}
+
+// A pipeline-start failure: the user-facing message plus the
+// OSStatus that caused it, when there is one. The wake-reconnect
+// sequence keys on OSStatus 35 specifically, so the status is
+// propagated as a number end to end instead of being recovered
+// by searching the message text (a device name or another status
+// containing "35" must not trigger the relaunch path).
+struct StartError {
+    let message: String
+    let osStatus: OSStatus?
+    init(_ message: String, osStatus: OSStatus? = nil) {
+        self.message = message
+        self.osStatus = osStatus
+    }
 }
 
 // DoP carrier rate for a DSD rate (64 / 128 / 256), 0 if unknown.
@@ -32,11 +47,105 @@ func isDoPCarrierRate(_ rate: Double) -> Bool {
         || abs(rate - 705600.0) < 1.0
 }
 
+// Settled engine state for the menu (v0.4.59, multithreading
+// phase 3). Menu construction on the main thread used to read
+// running / dopActive / dsdRate / safetyNotice etc. directly
+// while the engine queue could be mid-staircase, so a rebuild
+// could catch a half-finished transition (running=false
+// between the PCM stop and the DoP start, and so on) and the
+// display flickered. The menu now reads only this snapshot,
+// captured as one value when state settles -- at the end of a
+// staircase, on a state-change notification, or after a
+// main-thread restart -- and handed to main asynchronously.
+// sequence increases with every capture (across engine
+// instances, so a snapshot queued by a replaced engine cannot
+// overwrite a newer one); AppDelegate applies a snapshot only
+// if its sequence is newer than the one it already shows.
+struct EngineStateSnapshot {
+    let running: Bool
+    let dopActive: Bool
+    let dsdRate: Int
+    let muted: Bool
+    let safetyNotice: String?
+    let outputDevice: AudioDeviceInfo?
+    let pipelineSampleRate: Double
+    let sequence: Int
+}
+
 final class PassthroughEngine {
     private(set) var running = false
     private(set) var inputDevice: AudioDeviceInfo?
     private(set) var outputDevice: AudioDeviceInfo?
-    var onStateChange: (() -> Void)?
+    var onStateChange: ((EngineStateSnapshot) -> Void)?
+    // Set by AppDelegate (v0.4.58, multithreading phase 2):
+    // the same serial queue that runs the layer staircase.
+    // The PCM property listeners, the DoP device-alive
+    // listener and the safety timers (delayed volume
+    // restore, PCM safety monitor, transition-guard end)
+    // now run on it instead of main, so their repair work
+    // (zeroing, write-back, read-back, sleeps) no longer
+    // stops the UI, and they are serialized with the
+    // staircase by queue order -- an event that lands
+    // mid-staircase is handled after it settles, exactly
+    // as when everything ran on main. The volume-key
+    // watcher stays on main (UI-adjacent; AppDelegate).
+    // Defaults to main only so an unwired engine behaves
+    // as before; wireEngineCallbacks always sets it before
+    // any start, including after wholesale replacement.
+    var engineQueue: DispatchQueue = DispatchQueue.main
+    // Set by AppDelegate (v0.4.57, multithreading phase 1):
+    // true while a layer staircase executes on the engine
+    // queue. Safety work now shares that queue, so it
+    // cannot fire into the middle of a staircase; the
+    // defer checks below remain as a guard for work that
+    // was queued just before a staircase was dispatched
+    // (restoring bystander volumes early, or zeroing the
+    // DoP unity pin, would break the fail-silent order).
+    var isStaircaseRunning: (() -> Bool)?
+
+    // Snapshot sequence (v0.4.59): static so it keeps
+    // increasing when the engine is replaced wholesale after
+    // an OSStatus 35 poisoning; the lock only guards the
+    // counter, which is bumped from the engine queue and
+    // from main (main-thread restarts / mute).
+    private static let snapshotLock = NSLock()
+    private static var snapshotSequence = 0
+
+    // Capture the menu-facing state as one value. Callers
+    // capture at settled points (staircase end, state-change
+    // notification, after a synchronous main-thread restart);
+    // the fields themselves are read without a lock, as
+    // before -- the point is that the menu shows one
+    // consistent capture instead of re-reading live fields
+    // while the engine queue moves them.
+    // Race scope (v0.4.63, judgement item 2): a capture that
+    // races a lightweight setter (DoP volume / mute gain,
+    // written from main) can at worst show a one-step-stale
+    // value in the menu until the next capture; the audible
+    // state itself lives in the C glue's atomics, and every
+    // safety-relevant sequence (zero / read back / restore /
+    // unmute) runs serially on the engine queue, so no
+    // safety decision ever reads this snapshot. Full
+    // synchronization of the Swift-side fields would buy
+    // display exactness only, at the cost of locking around
+    // the IO-adjacent setters, so it is deliberately not
+    // done. The DoP heartbeat log likewise no longer reads
+    // dopVolumeDb from the IO thread.
+    func makeStateSnapshot() -> EngineStateSnapshot {
+        PassthroughEngine.snapshotLock.lock()
+        PassthroughEngine.snapshotSequence += 1
+        let sequence = PassthroughEngine.snapshotSequence
+        PassthroughEngine.snapshotLock.unlock()
+        return EngineStateSnapshot(
+            running: running,
+            dopActive: dopActive,
+            dsdRate: dsdRate,
+            muted: muted,
+            safetyNotice: safetyNotice,
+            outputDevice: outputDevice,
+            pipelineSampleRate: pipelineSampleRate,
+            sequence: sequence)
+    }
 
     private var inputUnit: AudioUnit?
     private var outputUnit: AudioUnit?
@@ -74,6 +183,16 @@ final class PassthroughEngine {
         var name: String
         var priorVolumes: [(element: UInt32, volume: Float32)]
         var priorVirtualMain: Float32?
+        // Mute state before the guard silenced the device
+        // (v0.4.67): a bystander the user had muted must
+        // still be muted after the guard ends, not
+        // unconditionally unmuted. Captured once, when the
+        // device is first recorded -- on a re-scan the
+        // device is already guard-muted, so re-reading it
+        // would record the guard's own mute (the selected
+        // device's pendingRestoreMute keeps its first
+        // record the same way).
+        var priorMute: Bool
     }
     private var guardActive = false
     private var guardMutedDevices: [GuardMutedDevice] = []
@@ -84,6 +203,18 @@ final class PassthroughEngine {
     private var inputNonInterleaved = true
     private var scratch: UnsafeMutablePointer<Float>?
     private let scratchFrames = 8192
+    // Preallocated input-callback buffers: the IO thread must
+    // not allocate (no malloc, no array creation per callback).
+    // inputScratch is the AudioUnitRender destination (two
+    // channel planes when non-interleaved), inputInterleaved
+    // the interleaved copy handed to the ring, and
+    // inputBufferList the AudioBufferList for the render call
+    // (sized for the 2-buffer non-interleaved case). Separate
+    // from scratch so the input and output IO threads do not
+    // share a buffer.
+    private var inputScratch: UnsafeMutablePointer<Float>?
+    private var inputInterleaved: UnsafeMutablePointer<Float>?
+    private var inputBufferList: UnsafeMutableRawPointer?
     private var underrunCount = 0
     private var inputCallbackCount = 0
     private var renderErrorCount = 0
@@ -93,9 +224,39 @@ final class PassthroughEngine {
 
     init() {
         scratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchFrames * 2)
-        dspIn = UnsafeMutablePointer<Float>.allocate(capacity: 256)
-        dspOut = UnsafeMutablePointer<Float>.allocate(capacity: 256)
+        dspIn = UnsafeMutablePointer<Float>.allocate(capacity: LilinDSP.blockFrames * 2)
+        dspOut = UnsafeMutablePointer<Float>.allocate(capacity: LilinDSP.blockFrames * 2)
         dopScratch = UnsafeMutablePointer<Int32>.allocate(capacity: dopScratchFrames * 2)
+        inputScratch = UnsafeMutablePointer<Float>.allocate(capacity: scratchFrames * 2)
+        inputInterleaved = UnsafeMutablePointer<Float>.allocate(capacity: scratchFrames * 2)
+        inputBufferList = UnsafeMutableRawPointer.allocate(
+            byteCount: MemoryLayout<AudioBufferList>.size
+                + MemoryLayout<AudioBuffer>.size,
+            alignment: MemoryLayout<AudioBufferList>.alignment)
+    }
+
+    deinit {
+        // Lifetime invariant (v0.4.64, judgement item 3):
+        // the AU render callbacks below hold this engine
+        // via Unmanaged.passUnretained, so deinit must
+        // never run while a unit could still call back.
+        // That holds because AppDelegate is the sole
+        // owner and releases an engine only after stop()
+        // (wholesale replacement in startTapPassthrough;
+        // otherwise the process exits). stop() ->
+        // cleanup() stops, uninitializes and disposes
+        // both units, so no callback can fire after it
+        // returns. Do not release an engine without
+        // stop() first; deinit deliberately does not
+        // stop the units itself (the fail-silent exit
+        // sequence in stop() must run in order).
+        scratch?.deallocate()
+        dspIn?.deallocate()
+        dspOut?.deallocate()
+        dopScratch?.deallocate()
+        inputScratch?.deallocate()
+        inputInterleaved?.deallocate()
+        inputBufferList?.deallocate()
     }
 
     // User settings (persisted by the app delegate in UserDefaults).
@@ -236,8 +397,68 @@ final class PassthroughEngine {
 
     private func savePersistedVolumeForDevice(
         _ uid: String, pending: Bool, _ volume: Float32) {
+        // An immediate (safety-path) save supersedes any
+        // coalesced drag save still waiting for this device,
+        // so the older drag value cannot land afterwards.
+        if !pending {
+            pendingPCMVolumeSaveLock.lock()
+            if let waiting = pendingPCMVolumeSave,
+               waiting.uid == uid {
+                pendingPCMVolumeSave = nil
+                pendingPCMVolumeSaveGeneration += 1
+            }
+            pendingPCMVolumeSaveLock.unlock()
+        }
         UserDefaults.standard.set(
             Double(volume), forKey: volumeKey(uid, pending: pending))
+    }
+
+    // Coalesced save for deliberate PCM volume changes
+    // (v0.4.66): a slider drag fires the property listener
+    // per step (and per property), and each event used to
+    // write UserDefaults. The safety judgement in
+    // pcmPropertyChanged still runs immediately on every
+    // event; only the persistence of the settled level is
+    // debounced. Flushed synchronously on stop / start so
+    // a transition or quit cannot lose the last value.
+    private var pendingPCMVolumeSave:
+        (uid: String, volume: Float32)?
+    private var pendingPCMVolumeSaveGeneration: Int = 0
+    // The listener/scheduler run on the engine queue while
+    // flush (stop/startTap) can arrive from the main
+    // thread (menu rate/bit-depth picks), so the pending
+    // state above is lock-guarded.
+    private let pendingPCMVolumeSaveLock = NSLock()
+
+    private func schedulePersistedPCMVolumeSave(
+        uid: String, volume: Float32) {
+        pendingPCMVolumeSaveLock.lock()
+        pendingPCMVolumeSave = (uid: uid, volume: volume)
+        pendingPCMVolumeSaveGeneration += 1
+        let generation: Int = pendingPCMVolumeSaveGeneration
+        pendingPCMVolumeSaveLock.unlock()
+        engineQueue.asyncAfter(deadline: .now() + 0.3) {
+            [weak self] in
+            guard let self = self else { return }
+            self.pendingPCMVolumeSaveLock.lock()
+            let current: Int =
+                self.pendingPCMVolumeSaveGeneration
+            self.pendingPCMVolumeSaveLock.unlock()
+            if current != generation { return }
+            self.flushPendingPCMVolumeSave()
+        }
+    }
+
+    private func flushPendingPCMVolumeSave() {
+        pendingPCMVolumeSaveLock.lock()
+        let waiting = pendingPCMVolumeSave
+        pendingPCMVolumeSave = nil
+        pendingPCMVolumeSaveGeneration += 1
+        pendingPCMVolumeSaveLock.unlock()
+        guard let waiting = waiting else { return }
+        UserDefaults.standard.set(
+            Double(waiting.volume),
+            forKey: volumeKey(waiting.uid, pending: false))
     }
 
     private func clearPersistedVolumeForDevice(
@@ -327,7 +548,9 @@ final class PassthroughEngine {
     // and only then ramps DSP gain up. If the volume state cannot
     // be verified, output stays silent (DSP gain 0, device volume
     // 0 / muted) with a menu notice; the user recovers by setting
-    // a non-maximum system volume or toggling mute. Never blast.
+    // a non-maximum system volume or unmuting from the menu
+    // (v0.4.67: both paths are wired to the recovery below).
+    // Never blast.
     private(set) var safetyNotice: String?
     private var safetyHoldDeviceID: AudioDeviceID = 0
     private var safetyHoldDeviceUID: String = ""
@@ -349,6 +572,15 @@ final class PassthroughEngine {
     // and mute the device, then verify by read-back. Returns true
     // only when the read-back confirms zero. A device with no
     // volume control at all returns false (nothing was zeroed).
+    // Most callers discard the result (`_ = zeroDeviceVolume(...)`,
+    // v0.4.64 judgement item 4) -- that is not a swallowed error:
+    // the read-back verification and its log line happen inside
+    // this function, and each caller re-verifies before anything
+    // can become audible (the target restore is checked with
+    // deviceVolumeMatches, mute is restored only after that
+    // verification, and an unverified state stays silent via
+    // device mute / DSP gain 0 / safety hold plus delayed
+    // retries). Representative sites are commented as such.
     private func zeroDeviceVolume(
         _ device: AudioDeviceID, label: String) -> Bool {
         let volumes: [(element: UInt32, volume: Float32)] =
@@ -380,9 +612,9 @@ final class PassthroughEngine {
         safetyHoldDeviceID = device
         safetyHoldDeviceUID = uid
         safetyNotice =
-            "音量を確認できないため無音で保持しています（システム音量を下げるかミュートを切り替えると再開します）"
+            "音量を確認できないため無音で保持しています（システム音量を設定するかミュートを解除すると再開します）"
         lilinLog("safety guard: HOLD silent on device \(device): \(reason)")
-        onStateChange?()
+        onStateChange?(makeStateSnapshot())
     }
 
     private func clearSafetyHold(reason: String) {
@@ -391,7 +623,7 @@ final class PassthroughEngine {
         safetyHoldDeviceUID = ""
         safetyNotice = nil
         lilinLog("safety guard: hold released: \(reason)")
-        onStateChange?()
+        onStateChange?(makeStateSnapshot())
     }
 
     // The guard mutes the device during transitions; the prior
@@ -417,6 +649,30 @@ final class PassthroughEngine {
         lilinLog("safety guard: device \(device) mute restored to \(mute) after volume verification")
     }
 
+    // User-initiated safety-hold recovery (v0.4.67): the
+    // user just set a volume (slider / volume keys, which
+    // unmute) or pressed unmute in the menu, so their
+    // latest intent is "audible at this level". Restoring
+    // the recorded prior mute there would undo that --
+    // e.g. the slider handler unmuted the device, then
+    // the property-listener recovery re-muted it because
+    // the device had been muted before the guard zeroed
+    // it. Drop the pending record instead and make sure
+    // the device is unmuted, so the promised recovery
+    // actually resumes. Automatic verified restores
+    // (delayed restore, PCM-start repair, guarded device
+    // change) keep restorePendingDeviceMute above: no
+    // user intent intervenes there.
+    private func discardPendingDeviceMuteForUserRecovery(
+        _ device: AudioDeviceID) {
+        if pendingRestoreMuteDeviceID == 0 ||
+            pendingRestoreMuteDeviceID == device {
+            pendingRestoreMute = nil
+            pendingRestoreMuteDeviceID = 0
+        }
+        setDeviceOutputMute(device, muted: false)
+    }
+
     // Delayed restore retries (v0.4.7): the HAL may apply its own
     // stored volume after our immediate write, or settle the
     // rate/format restore late. Only rescue the specific failure
@@ -433,65 +689,94 @@ final class PassthroughEngine {
         generation: Int) {
         let delays: [Double] = [0.5, 1.5, 3.0]
         for delay in delays {
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            engineQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
                 guard let self = self else { return }
-                if generation != self.volumeRestoreGeneration { return }
-                if self.dopActive { return }
-                if deviceHogOwner(device) == getpid() { return }
-                var rate: Float64 = 0
-                let rateOK: Bool = getDeviceProperty(
-                    device, kAudioDevicePropertyNominalSampleRate, &rate)
-                if !rateOK || rate <= 0 {
-                    lilinLog("DoP: delayed volume restore skipped, device \(device) unavailable; pending target kept")
-                    return
-                }
-                if isDoPCarrierRate(rate) { return }
-                let target: Float32? =
-                    self.representativeVolume(volumes, virtualMain)
-                let currentVolumes: [(element: UInt32, volume: Float32)] =
-                    deviceOutputVolumes(device)
-                let currentMain: Float32? = deviceVirtualMainVolume(device)
-                let current: Float32? =
-                    self.representativeVolume(currentVolumes, currentMain)
-                guard let targetValue = target else { return }
-                guard let currentValue = current else { return }
-                if abs(currentValue - targetValue) <= 0.01 {
-                    self.clearPersistedVolumeForDevice(uid, pending: true)
-                    lilinLog("DoP: delayed volume restore confirmed at \(currentValue) on device \(device); pending target cleared")
-                    self.restorePendingDeviceMute(device)
-                    self.clearSafetyHold(
-                        reason: "delayed restore confirmed at \(currentValue)")
-                    return
-                }
-                // Stand down only for a deliberate non-maximum,
-                // non-zero level. Zero is our own guard state
-                // (v0.4.12), not a user choice, so re-apply the
-                // target in that case instead of respecting it.
-                if currentValue > 0.001 && currentValue < 0.99 {
-                    self.clearPersistedVolumeForDevice(uid, pending: true)
-                    self.savePersistedVolumeForDevice(
-                        uid, pending: false, currentValue)
-                    lilinLog("DoP: delayed volume restore stood down, current=\(currentValue) target=\(targetValue); respecting current level")
-                    self.restorePendingDeviceMute(device)
-                    self.clearSafetyHold(
-                        reason: "delayed restore stands down at verified volume \(currentValue)")
-                    return
-                }
-                if targetValue >= 0.99 { return }
-                lilinLog("DoP: delayed volume restore re-applying target=\(targetValue) on device \(device) (current=\(currentValue))")
-                _ = self.zeroDeviceVolume(
-                    device, label: "delayed restore")
-                self.applyDeviceVolume(device, volumes, virtualMain)
-                Thread.sleep(forTimeInterval: 0.05)
-                if self.deviceVolumeMatches(
-                    device, volumes, virtualMain,
-                    logLabel: "delayed restore") {
-                    self.clearPersistedVolumeForDevice(uid, pending: true)
-                    self.restorePendingDeviceMute(device)
-                    self.clearSafetyHold(
-                        reason: "delayed restore confirmed after zero-first re-apply")
-                }
+                self.delayedVolumeRestoreTick(
+                    device: device, uid: uid, volumes: volumes,
+                    virtualMain: virtualMain,
+                    generation: generation)
             }
+        }
+    }
+
+    private func delayedVolumeRestoreTick(
+        device: AudioDeviceID,
+        uid: String,
+        volumes: [(element: UInt32, volume: Float32)],
+        virtualMain: Float32?,
+        generation: Int) {
+        if generation != volumeRestoreGeneration { return }
+        if isStaircaseRunning?() == true {
+            // Defer, not drop (v0.4.57): the restore
+            // must land after the staircase settles;
+            // the guard holds silence meanwhile.
+            engineQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self = self else { return }
+                self.delayedVolumeRestoreTick(
+                    device: device, uid: uid,
+                    volumes: volumes,
+                    virtualMain: virtualMain,
+                    generation: generation)
+            }
+            return
+        }
+        if dopActive { return }
+        if deviceHogOwner(device) == getpid() { return }
+        var rate: Float64 = 0
+        let rateOK: Bool = getDeviceProperty(
+            device, kAudioDevicePropertyNominalSampleRate, &rate)
+        if !rateOK || rate <= 0 {
+            lilinLog("DoP: delayed volume restore skipped, device \(device) unavailable; pending target kept")
+            return
+        }
+        if isDoPCarrierRate(rate) { return }
+        let target: Float32? =
+            representativeVolume(volumes, virtualMain)
+        let currentVolumes: [(element: UInt32, volume: Float32)] =
+            deviceOutputVolumes(device)
+        let currentMain: Float32? = deviceVirtualMainVolume(device)
+        let current: Float32? =
+            representativeVolume(currentVolumes, currentMain)
+        guard let targetValue = target else { return }
+        guard let currentValue = current else { return }
+        if abs(currentValue - targetValue) <= 0.01 {
+            clearPersistedVolumeForDevice(uid, pending: true)
+            lilinLog("DoP: delayed volume restore confirmed at \(currentValue) on device \(device); pending target cleared")
+            restorePendingDeviceMute(device)
+            clearSafetyHold(
+                reason: "delayed restore confirmed at \(currentValue)")
+            return
+        }
+        // Stand down only for a deliberate non-maximum,
+        // non-zero level. Zero is our own guard state
+        // (v0.4.12), not a user choice, so re-apply the
+        // target in that case instead of respecting it.
+        if currentValue > 0.001 && currentValue < 0.99 {
+            clearPersistedVolumeForDevice(uid, pending: true)
+            savePersistedVolumeForDevice(
+                uid, pending: false, currentValue)
+            lilinLog("DoP: delayed volume restore stood down, current=\(currentValue) target=\(targetValue); respecting current level")
+            restorePendingDeviceMute(device)
+            clearSafetyHold(
+                reason: "delayed restore stands down at verified volume \(currentValue)")
+            return
+        }
+        if targetValue >= 0.99 { return }
+        lilinLog("DoP: delayed volume restore re-applying target=\(targetValue) on device \(device) (current=\(currentValue))")
+        // Return discarded: the target apply right below
+        // is verified by deviceVolumeMatches, and the
+        // device stays muted until that passes.
+        _ = zeroDeviceVolume(
+            device, label: "delayed restore")
+        applyDeviceVolume(device, volumes, virtualMain)
+        Thread.sleep(forTimeInterval: 0.05)
+        if deviceVolumeMatches(
+            device, volumes, virtualMain,
+            logLabel: "delayed restore") {
+            clearPersistedVolumeForDevice(uid, pending: true)
+            restorePendingDeviceMute(device)
+            clearSafetyHold(
+                reason: "delayed restore confirmed after zero-first re-apply")
         }
     }
 
@@ -512,6 +797,10 @@ final class PassthroughEngine {
     private var pcmPropertyListeners:
         [(AudioObjectPropertyAddress, AudioObjectPropertyListenerBlock)] = []
     private var pcmPropertyListenerDeviceID: AudioDeviceID = 0
+    // One deferred pcmPropertyChanged re-check at a time
+    // (v0.4.57); it re-reads fresh state, so coalescing
+    // events that arrive during a staircase loses nothing.
+    private var pcmPropertyRecheckPending: Bool = false
 
     // Observe the PCM volume at PCM start (v0.4.7/v0.4.8, fail-safe
     // rework v0.4.12): remember it as the last known good level for
@@ -596,6 +885,10 @@ final class PassthroughEngine {
                 safetyWatchUntil = Date().addingTimeInterval(5.0)
                 safetyWatchTargetVolume = desiredValue
                 rememberDeviceMuteBeforeGuardZero(output.id)
+                // Return discarded: the repair target is
+                // verified by deviceVolumeMatches below;
+                // unverified means DSP compensation/hold,
+                // never a ramp into an unknown level.
                 _ = zeroDeviceVolume(
                     output.id, label: "PCM-start repair")
                 lilinLog("safety guard: PCM-start repair target=\(desiredValue) on device \(output.id) (was \(currentValue))")
@@ -666,10 +959,14 @@ final class PassthroughEngine {
             // Unknown maximum and no restore target: fail silent.
             // Zero the device, hold DSP gain at 0, and wait for
             // the user to set a volume (property listener) or
-            // toggle mute. This is the never-blast invariant.
+            // unmute from the menu (setMuted recovery,
+            // v0.4.67). This is the never-blast invariant.
             safetyWatchUntil = Date().addingTimeInterval(5.0)
             safetyWatchTargetVolume = nil
             rememberDeviceMuteBeforeGuardZero(output.id)
+            // Return discarded: DSP gain is held at 0 and
+            // the safety hold/monitor re-checks the volume
+            // regardless of whether this zero landed.
             _ = zeroDeviceVolume(
                 output.id, label: "unknown maximum at PCM start")
             pcmSafetyTargetGain = 0.0
@@ -705,7 +1002,7 @@ final class PassthroughEngine {
     // lowering it), then ramp DSP gain back to unity. Checks are
     // cheap and stop on stop()/mode switch via the generation.
     private func schedulePCMSafetyMonitor(generation: Int) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        engineQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self else { return }
             self.pcmSafetyMonitorTick(generation: generation)
         }
@@ -713,6 +1010,13 @@ final class PassthroughEngine {
 
     private func pcmSafetyMonitorTick(generation: Int) {
         if generation != pcmSafetyGeneration { return }
+        if isStaircaseRunning?() == true {
+            // Defer (v0.4.57): releasing the hold mid-staircase
+            // could unmute into an unsettled route; staying
+            // silent until it settles is the safe direction.
+            schedulePCMSafetyMonitor(generation: generation)
+            return
+        }
         if !running || dopActive { return }
         guard let desiredValue = pcmSafetyDesiredVolume else { return }
         let device: AudioDeviceID = pcmSafetyDeviceID
@@ -745,7 +1049,7 @@ final class PassthroughEngine {
                 reason: "device volume settled at \(currentValue)")
             return
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { [weak self] in
+        engineQueue.asyncAfter(deadline: .now() + 2.0) { [weak self] in
             guard let self = self else { return }
             self.pcmSafetyMonitorTick(generation: generation)
         }
@@ -771,7 +1075,7 @@ final class PassthroughEngine {
             mSelector: kAudioDevicePropertyNominalSampleRate,
             mScope: kAudioObjectPropertyScopeGlobal, mElement: 0))
         addresses.append(AudioObjectPropertyAddress(
-            mSelector: AudioObjectPropertySelector(0x766D7663), // 'vmvc'
+            mSelector: virtualMainVolumeSelector,
             mScope: kAudioObjectPropertyScopeOutput, mElement: 0))
         for element: UInt32 in [0, 1, 2] {
             addresses.append(AudioObjectPropertyAddress(
@@ -781,7 +1085,7 @@ final class PassthroughEngine {
         }
         for var address in addresses {
             let st = AudioObjectAddPropertyListenerBlock(
-                deviceID, &address, DispatchQueue.main, block)
+                deviceID, &address, engineQueue, block)
             if st == noErr {
                 pcmPropertyListeners.append((address, block))
             } else {
@@ -796,14 +1100,49 @@ final class PassthroughEngine {
             for entry in pcmPropertyListeners {
                 var address: AudioObjectPropertyAddress = entry.0
                 _ = AudioObjectRemovePropertyListenerBlock(
-                    deviceID, &address, DispatchQueue.main, entry.1)
+                    deviceID, &address, engineQueue, entry.1)
             }
         }
         pcmPropertyListeners = []
         pcmPropertyListenerDeviceID = 0
     }
 
-    private func pcmPropertyChanged(deviceID: AudioDeviceID, uid: String) {
+    private func pcmPropertyChanged(deviceID: AudioDeviceID,
+                                    uid: String,
+                                    deferred: Bool = false) {
+        // Defer while a staircase runs (v0.4.57), like the
+        // other safety timers: the volume/rate writes it
+        // makes (zeroing, the DoP unity pin, restores) are
+        // its own, and reacting to them here -- e.g. zeroing
+        // a unity pin as a "late reset" -- would fight the
+        // fail-silent sequence. But dropping the event
+        // entirely would also drop an external rate change
+        // (with its volume-to-maximum reset) that landed
+        // mid-staircase, so re-check 0.5 s later against
+        // fresh state; the dopActive/running checks below
+        // then decide, as they did when this listener queued
+        // behind the old synchronous transition. Coalesced:
+        // one pending re-check covers every event meanwhile.
+        if isStaircaseRunning?() == true {
+            // The deferred re-check reschedules itself;
+            // fresh events coalesce into it.
+            if deferred || !pcmPropertyRecheckPending {
+                pcmPropertyRecheckPending = true
+                engineQueue.asyncAfter(
+                    deadline: .now() + 0.5) { [weak self] in
+                    guard let self = self else { return }
+                    self.pcmPropertyChanged(deviceID: deviceID,
+                                            uid: uid,
+                                            deferred: true)
+                }
+            }
+            return
+        }
+        pcmPropertyRecheckPending = false
+        // A block queued before unregisterPCMPropertyListeners
+        // ran (stop / engine replacement) must not repair
+        // against a pipeline that has moved on (v0.4.58).
+        if pcmPropertyListenerDeviceID != deviceID { return }
         if !running || dopActive { return }
         if safetyRepairInProgress { return }
         if let output = outputDevice {
@@ -891,7 +1230,11 @@ final class PassthroughEngine {
                 savePersistedVolumeForDevice(
                     uid, pending: false, currentValue)
                 clearPersistedVolumeForDevice(uid, pending: true)
-                restorePendingDeviceMute(deviceID)
+                // User recovery (v0.4.67): do not restore
+                // the prior mute over the unmute the
+                // slider / volume keys just performed.
+                discardPendingDeviceMuteForUserRecovery(
+                    deviceID)
                 clearSafetyHold(
                     reason: "user set volume \(currentValue)")
                 dsp?.setPCMOutputGain(1.0)
@@ -968,8 +1311,12 @@ final class PassthroughEngine {
         }
         // Deliberate PCM volume change: remember it. A maximum
         // reached this way is honored by the next DoP capture.
+        // Persistence is coalesced (v0.4.66); everything above
+        // this point (rate-change, hold, late-reset safety
+        // judgement) already ran immediately on this event.
         if currentValue > 0.001 {
-            savePersistedVolumeForDevice(uid, pending: false, currentValue)
+            schedulePersistedPCMVolumeSave(
+                uid: uid, volume: currentValue)
         }
         if currentValue >= 0.99 {
             pcmMaximumObservedThisLaunch = true
@@ -1000,6 +1347,7 @@ final class PassthroughEngine {
     // a one-shot log of the first render callback's buffer layout.
     private var dopPeakIn: Float = 0
     private var dopFirstCallbackLogged = false
+    private var dopCapFillCount = 0
     private var deviceAliveListener: AudioObjectPropertyListenerBlock?
 
     // Mute (v0.4.5: available in both modes). Live state only —
@@ -1017,12 +1365,25 @@ final class PassthroughEngine {
     // setting, which muting never touches.
     private(set) var muted = false
     func setMuted(_ mute: Bool) {
-        guard running, mute != muted else { return }
+        // PCM safety-hold recovery is reachable through
+        // setMuted(false) even when the engine mute flag
+        // is already false (v0.4.67): during a hold the
+        // DEVICE is muted by the guard while this flag
+        // stays false, and the menu's unmute press is
+        // routed here (see muteAction). Before this, the
+        // PCM branch below -- including its hold recovery
+        // -- was unreachable from the menu, which toggled
+        // the device mute directly, so the notice's
+        // "unmute to resume" guidance never resumed.
+        guard running,
+              mute != muted ||
+              (!mute && !dopActive && safetyHoldDeviceID != 0)
+        else { return }
         if dopActive {
             muted = mute
             dsp?.setDoPMuted(mute)
             lilinLog("DoP mute \(mute ? "ON (modulator input ramped to true zero; idle pattern continues)" : "OFF (back to \(dopVolumeDb) dB)")")
-            onStateChange?()
+            onStateChange?(makeStateSnapshot())
             return
         }
         guard let outU = outputUnit else { return }
@@ -1049,7 +1410,11 @@ final class PassthroughEngine {
                         }
                         clearPersistedVolumeForDevice(
                             uid, pending: true)
-                        restorePendingDeviceMute(device)
+                        // User pressed unmute (v0.4.67):
+                        // the prior mute must not be
+                        // restored over it.
+                        discardPendingDeviceMuteForUserRecovery(
+                            device)
                         clearSafetyHold(
                             reason: "mute toggle, volume verified at \(currentValue)")
                         dsp?.setPCMOutputGain(1.0)
@@ -1062,14 +1427,21 @@ final class PassthroughEngine {
                 }
             }
             // Drop whatever accumulated while muted, so playback resumes
-            // at live latency instead of trailing the backlog
-            ring?.reset()
-            outRing?.reset()
-            AudioOutputUnitStart(outU)
+            // at live latency instead of trailing the backlog.
+            // Only when the unit was actually stopped
+            // (v0.4.67): a safety-hold unmute with the flag
+            // already false finds the unit running (DSP
+            // gain was the silence), and resetting the
+            // rings / restarting it would only add a gap.
+            if muted {
+                ring?.reset()
+                outRing?.reset()
+                AudioOutputUnitStart(outU)
+            }
         }
         muted = mute
-        lilinLog("output unit \(mute ? "MUTED (input still running)" : "UNMUTED (rings reset)")")
-        onStateChange?()
+        lilinLog("output unit \(mute ? "MUTED (input still running)" : "UNMUTED")")
+        onStateChange?(makeStateSnapshot())
     }
 
     // Guarded rate / bit-depth change from the menu (v0.4.12).
@@ -1224,13 +1596,20 @@ final class PassthroughEngine {
         }
         // If the excepted device was silenced as a bystander
         // earlier (device switch), restore it before use.
+        // Volume first, while the guard mute still holds,
+        // then the prior mute state (v0.4.67) -- a device
+        // the user had muted stays muted as the selected
+        // device too; its mute then belongs to the user /
+        // safety guard, exactly as if it had never been a
+        // bystander.
         var kept: [GuardMutedDevice] = []
         for entry in guardMutedDevices {
             if entry.id == exceptDeviceID {
-                setDeviceOutputMute(entry.id, muted: false)
                 applyDeviceVolume(entry.id, entry.priorVolumes,
                                   entry.priorVirtualMain)
-                lilinLog("transition guard: restored newly selected device \(entry.name) (id \(entry.id)) volume")
+                setDeviceOutputMute(entry.id,
+                                    muted: entry.priorMute)
+                lilinLog("transition guard: restored newly selected device \(entry.name) (id \(entry.id)) volume, mute=\(entry.priorMute)")
             } else {
                 kept.append(entry)
             }
@@ -1254,6 +1633,11 @@ final class PassthroughEngine {
             for v in volumes {
                 zeroed.append((v.element, 0))
             }
+            // Capture the prior mute before silencing
+            // (v0.4.67); only used when the device is first
+            // recorded (see GuardMutedDevice.priorMute).
+            let priorMute: Bool =
+                deviceOutputMute(device.id) ?? false
             applyDeviceVolume(device.id, zeroed, 0)
             setDeviceOutputMute(device.id, muted: true)
             // Record the current values as the restore target.
@@ -1261,7 +1645,10 @@ final class PassthroughEngine {
             // picks up a volume the user raised meanwhile (the
             // volume keys target the speakers during DoP), so
             // it is re-zeroed for the transition and restored
-            // to the raised value afterwards.
+            // to the raised value afterwards. The prior mute
+            // is NOT re-recorded then: the device is already
+            // guard-muted, and the first record is the user's
+            // own state (v0.4.67).
             var recorded = false
             for i in guardMutedDevices.indices {
                 if guardMutedDevices[i].id == device.id {
@@ -1275,7 +1662,8 @@ final class PassthroughEngine {
                 guardMutedDevices.append(GuardMutedDevice(
                     id: device.id, name: device.name,
                     priorVolumes: volumes,
-                    priorVirtualMain: virtualMain))
+                    priorVirtualMain: virtualMain,
+                    priorMute: priorMute))
             }
             lilinLog("transition guard: zeroed bystander device \(device.name) (id \(device.id), prior volume \(currentValue))")
         }
@@ -1290,11 +1678,26 @@ final class PassthroughEngine {
     // whole DoP session (v0.4.20).
     private func scheduleEndTransitionGuard() {
         let generation = guardGeneration
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+        engineQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self = self else { return }
-            if generation != self.guardGeneration { return }
-            self.endTransitionGuardNow()
+            self.endTransitionGuardTick(generation: generation)
         }
+    }
+
+    private func endTransitionGuardTick(generation: Int) {
+        if generation != guardGeneration { return }
+        if isStaircaseRunning?() == true {
+            // Defer (v0.4.57): bystanders stay silent until
+            // the staircase settles and the OS default has
+            // migrated, as when this timer was serialized
+            // behind the synchronous transition on main.
+            engineQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self = self else { return }
+                self.endTransitionGuardTick(generation: generation)
+            }
+            return
+        }
+        endTransitionGuardNow()
     }
 
     func endTransitionGuardNow() {
@@ -1302,10 +1705,15 @@ final class PassthroughEngine {
         if !guardActive { return }
         guardActive = false
         for entry in guardMutedDevices {
-            setDeviceOutputMute(entry.id, muted: false)
+            // Volume first, while the guard mute still
+            // holds, then the prior mute state (v0.4.67):
+            // a bystander the user had muted is restored
+            // muted, never unconditionally unmuted.
             applyDeviceVolume(entry.id, entry.priorVolumes,
                               entry.priorVirtualMain)
-            lilinLog("transition guard: restored bystander device \(entry.name) (id \(entry.id)) volume")
+            setDeviceOutputMute(entry.id,
+                                muted: entry.priorMute)
+            lilinLog("transition guard: restored bystander device \(entry.name) (id \(entry.id)) volume, mute=\(entry.priorMute)")
         }
         guardMutedDevices = []
         lilinLog("transition guard: ended")
@@ -1315,12 +1723,13 @@ final class PassthroughEngine {
     // output stays on the physical device; the tap mutes the original
     // mix while running. (The legacy BlackHole route was removed in
     // v0.3.0; Tap is the only input path.)
-    func startTap(output: AudioDeviceInfo) -> String? {
+    func startTap(output: AudioDeviceInfo) -> StartError? {
+        flushPendingPCMVolumeSave()
         // Guard the whole (re)start (v0.4.17): from before the old
         // tap is destroyed / hog mode moves the OS default, until
         // the new pipeline is running and settled.
         beginTransitionGuard(exceptDeviceID: output.id)
-        let result: String?
+        let result: StartError?
         if outputMode == .dop {
             result = startTapDoP(output: output)
         } else {
@@ -1336,13 +1745,16 @@ final class PassthroughEngine {
         return result
     }
 
-    private func startTapPCM(output: AudioDeviceInfo) -> String? {
+    private func startTapPCM(output: AudioDeviceInfo) -> StartError? {
         stop(fromTransition: true)
         // Re-sync the OS default output to the selected device
         // (v0.4.17): leaving DoP, hog release usually restores
         // the pre-DoP default by itself, but do not rely on it —
         // the PCM output unit follows the OS default. The guard
         // tap keeps the original mix muted while this settles.
+        // Return discarded: setSystemDefaultOutputDevice
+        // verifies by read-back internally (logged), and
+        // logSystemDefaultOutput below re-reads the result.
         _ = setSystemDefaultOutputDevice(output.id)
         // Remember/repair the PCM device volume before audio
         // starts (v0.4.7): a pending DoP-exit restore that left
@@ -1365,8 +1777,8 @@ final class PassthroughEngine {
                                           outputChannels: output.outputChannels,
                                           sampleRate: selectedRate)
         let (session, error) = TapSession.create(targetRate: selectedRate)
-        if let error = error { lilinLog("startTap failed: \(error)"); return error }
-        guard let session = session else { return "Process Tapの作成に失敗しました" }
+        if let error = error { lilinLog("startTap failed: \(error.message)"); return error }
+        guard let session = session else { return StartError("Process Tapの作成に失敗しました") }
         let synth = AudioDeviceInfo(id: session.aggregateID, name: "Process Tap（システム全体）",
                                     uid: "tap-aggregate", inputChannels: 2, outputChannels: 0,
                                     sampleRate: session.format.mSampleRate)
@@ -1390,8 +1802,10 @@ final class PassthroughEngine {
     // Input: tap aggregate at 88.2 kHz base; the OS resamples the tap
     // mix to 88.2 kHz (44.1 kHz-family content exact, 48 kHz-family
     // cross-converted by the OS — the accepted tradeoff from
-    // DOP_DESIGN_NOTES.md). The engine oversample parameter equals
-    // the DSD rate number (64 / 128 / 256); at an 88.2 kHz base the
+    // DOP_DESIGN_NOTES.md, a design record in the Lilin
+    // repository, not in this one). The engine oversample
+    // parameter equals the DSD rate number (64 / 128 / 256);
+    // at an 88.2 kHz base the
     // actual OSR is half that (32 / 64 / 128), so the modulator
     // runs at 2.8224 / 5.6448 / 11.2896 MHz = DSD64 / 128 / 256.
     // (88.2 kHz base chosen over 44.1 kHz: same modulator rates, and
@@ -1407,7 +1821,7 @@ final class PassthroughEngine {
     // re-applied), so no blast and no stale device state.
     // Entering DoP is an explicit user action; the prior device rate
     // and volumes are remembered and restored by stop().
-    private func startTapDoP(output: AudioDeviceInfo) -> String? {
+    private func startTapDoP(output: AudioDeviceInfo) -> StartError? {
         stop(fromTransition: true) // also restores any previous DoP device state
         // Deliberately NO system-default sync here (v0.4.24).
         // v0.4.17 pointed the OS default at the DoP device before
@@ -1438,7 +1852,7 @@ final class PassthroughEngine {
             }
         }
         guard bestRate != 0 else {
-            return "選択デバイスはDoPキャリア（176.4/352.8/705.6kHz）に対応していません"
+            return StartError("選択デバイスはDoPキャリア（176.4/352.8/705.6kHz）に対応していません")
         }
         let requestedCarrier = dopCarrierRateHz(forDSDRate: dsdRate)
         let chosenRate: Int
@@ -1586,10 +2000,12 @@ final class PassthroughEngine {
         // while we change the rate.
         let owner = deviceHogOwner(output.id)
         if owner != -1 && owner != getpid() {
-            return "出力デバイスは他のアプリが排他使用中です (pid \(owner))"
+            return StartError("出力デバイスは他のアプリが排他使用中です (pid \(owner))")
         }
-        guard setDeviceHogMode(output.id, owner: getpid()) else {
-            return "出力デバイスの排他取得（hog mode）に失敗しました（ログ参照）"
+        let hogResult = setDeviceHogMode(output.id, owner: getpid())
+        guard hogResult.ok else {
+            return StartError("出力デバイスの排他取得（hog mode）に失敗しました（ログ参照）",
+                              osStatus: hogResult.osStatus == noErr ? nil : hogResult.osStatus)
         }
         dopDeviceID = output.id
         dopDeviceUID = output.uid
@@ -1606,12 +2022,19 @@ final class PassthroughEngine {
         // system mix at an unverified level. Unity is pinned only
         // at the last moment, after the tap exists and just
         // before the DoP stream starts.
+        // Return discarded: hog mode is held and no
+        // stream is running yet; unity is pinned only
+        // just before the DoP stream starts, and any
+        // failure path goes through stop()'s verified
+        // exit sequence.
         _ = zeroDeviceVolume(output.id, label: "DoP entry")
 
         if abs(priorRate - carrierRate) > 1.0 {
-            guard setDeviceNominalSampleRate(output.id, carrierRate) else {
+            let rateResult = setDeviceNominalSampleRate(output.id, carrierRate)
+            guard rateResult.ok else {
                 stop(fromTransition: true)
-                return "デバイスを\(Int(carrierRate / 1000))kHzに設定できませんでした（ログ参照）"
+                return StartError("デバイスを\(Int(carrierRate / 1000))kHzに設定できませんでした（ログ参照）",
+                                  osStatus: rateResult.osStatus == noErr ? nil : rateResult.osStatus)
             }
         }
         // Integer physical format (v0.4.1): without this the virtual
@@ -1633,9 +2056,11 @@ final class PassthroughEngine {
             _ = getDeviceProperty(output.id, kAudioDevicePropertyNominalSampleRate, &rateNow)
             if abs(rateNow - carrierRate) > 1.0 {
                 lilinLog("DoP: rate moved to \(rateNow)Hz after physical format set; resetting to \(carrierRate)Hz")
-                guard setDeviceNominalSampleRate(output.id, carrierRate) else {
+                let rateResult = setDeviceNominalSampleRate(output.id, carrierRate)
+                guard rateResult.ok else {
                     stop(fromTransition: true)
-                    return "デバイスを\(Int(carrierRate / 1000))kHzに設定できませんでした（ログ参照）"
+                    return StartError("デバイスを\(Int(carrierRate / 1000))kHzに設定できませんでした（ログ参照）",
+                                      osStatus: rateResult.osStatus == noErr ? nil : rateResult.osStatus)
                 }
             }
         } else {
@@ -1643,19 +2068,19 @@ final class PassthroughEngine {
         }
         let (session, error) = TapSession.create(targetRate: 88200)
         if let error = error {
-            lilinLog("DoP: tap create failed: \(error)")
+            lilinLog("DoP: tap create failed: \(error.message)")
             stop(fromTransition: true)
             return error
         }
         guard let session = session else {
             stop(fromTransition: true)
-            return "Process Tapの作成に失敗しました"
+            return StartError("Process Tapの作成に失敗しました")
         }
         guard abs(session.format.mSampleRate - 88200) < 1.0 else {
             lilinLog("DoP: aggregate rate \(session.format.mSampleRate)Hz != 88200Hz; aborting DoP")
             session.destroy()
             stop(fromTransition: true)
-            return "入力集約デバイスが88.2kHzになりませんでした（ログ参照）"
+            return StartError("入力集約デバイスが88.2kHzになりませんでした（ログ参照）")
         }
         let synth = AudioDeviceInfo(id: session.aggregateID, name: "Process Tap（システム全体）",
                                     uid: "tap-aggregate", inputChannels: 2, outputChannels: 0,
@@ -1705,7 +2130,13 @@ final class PassthroughEngine {
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsAlive,
                                                  mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self = self, self.dopActive else { return }
+            // Same stale-block guard as the PCM listener:
+            // after unregister (stop / replacement) or a
+            // re-register for another device, a queued block
+            // must not trigger a fallback (v0.4.58).
+            guard let self = self, self.dopActive,
+                  self.deviceAliveListener != nil,
+                  self.dopDeviceID == deviceID else { return }
             var alive: UInt32 = 1
             _ = getDeviceProperty(deviceID, kAudioDevicePropertyDeviceIsAlive, &alive)
             lilinLog("DoP: device \(deviceID) alive=\(alive)")
@@ -1715,7 +2146,7 @@ final class PassthroughEngine {
         }
         deviceAliveListener = block
         let st = AudioObjectAddPropertyListenerBlock(deviceID, &address,
-                                                     DispatchQueue.main, block)
+                                                     engineQueue, block)
         lilinLog("DoP: device-alive listener on \(deviceID): OSStatus \(st)")
     }
 
@@ -1727,18 +2158,18 @@ final class PassthroughEngine {
         var address = AudioObjectPropertyAddress(mSelector: kAudioDevicePropertyDeviceIsAlive,
                                                  mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
         _ = AudioObjectRemovePropertyListenerBlock(dopDeviceID, &address,
-                                                   DispatchQueue.main, block)
+                                                   engineQueue, block)
         deviceAliveListener = nil
     }
 
     private func startPipeline(input: AudioDeviceInfo, output: AudioDeviceInfo,
-                               dop: Bool = false) -> String? {
+                               dop: Bool = false) -> StartError? {
         // Callers stop() first (startTapPCM / startTapDoP); in DoP
         // mode the device is already prepared (hog + carrier rate) and
         // must not be torn down here.
         lilinLog("start(raw AU): input=\(input.name) id=\(input.id) rate=\(input.sampleRate) / output=\(output.name) id=\(output.id) rate=\(output.sampleRate)")
         if input.id == output.id {
-            return "入力と出力に同じデバイスは選べません（フィードバックになります）"
+            return StartError("入力と出力に同じデバイスは選べません（フィードバックになります）")
         }
         inputDevice = input
         outputDevice = output
@@ -1769,8 +2200,9 @@ final class PassthroughEngine {
         dopIdleOnly = false
 
         // ---- input unit (AUHAL) ----
-        guard let inU = makeUnit(subType: kAudioUnitSubType_HALOutput) else {
-            return "入力ユニットを作成できませんでした"
+        let (inUnit, inUnitStatus) = makeUnit(subType: kAudioUnitSubType_HALOutput)
+        guard let inU = inUnit else {
+            return StartError("入力ユニットを作成できませんでした", osStatus: inUnitStatus)
         }
         inputUnit = inU
         var enable: UInt32 = 1
@@ -1783,8 +2215,10 @@ final class PassthroughEngine {
                                   kAudioUnitScope_Output, 0, &disable,
                                   UInt32(MemoryLayout<UInt32>.size))
         lilinLog("AUHAL disable output IO: OSStatus \(st)")
-        if setCurrentDevice(inU, input.id, label: "input") != noErr {
-            cleanup(); return "入力デバイスを設定できませんでした（ログ参照）"
+        let inputDeviceStatus = setCurrentDevice(inU, input.id, label: "input")
+        if inputDeviceStatus != noErr {
+            cleanup()
+            return StartError("入力デバイスを設定できませんでした（ログ参照）", osStatus: inputDeviceStatus)
         }
         // Pin the input bus format to the device's nominal rate/format.
         // (Reading it back without setting it returned a stale 44100 default,
@@ -1808,15 +2242,22 @@ final class PassthroughEngine {
         guard st == noErr, asbd.mSampleRate > 0, asbd.mChannelsPerFrame >= 1,
               asbd.mFormatID == kAudioFormatLinearPCM,
               (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0, asbd.mBitsPerChannel == 32 else {
-            cleanup(); return "入力フォーマットが想定外です（ログ参照）"
+            cleanup()
+            return StartError("入力フォーマットが想定外です（ログ参照）", osStatus: st == noErr ? nil : st)
         }
         inputNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         if asbd.mSampleRate != sampleRate { sampleRate = asbd.mSampleRate }
         if dop && abs(asbd.mSampleRate - 88200) > 1.0 {
             cleanup()
-            return "DoP入力が88.2kHzではありません (\(Int(asbd.mSampleRate))Hz)"
+            return StartError("DoP入力が88.2kHzではありません (\(Int(asbd.mSampleRate))Hz)")
         }
 
+        // passUnretained (not retained): the engine
+        // outlives its units -- AppDelegate owns it and
+        // releases it only after stop()/cleanup() has
+        // disposed both units (v0.4.64, judgement item 3;
+        // see deinit/cleanup). Retaining here would form
+        // a cycle through the unit for no benefit.
         var inputCb = AURenderCallbackStruct(inputProc: inputRenderCallback,
                                              inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
         st = AudioUnitSetProperty(inU, kAudioOutputUnitProperty_SetInputCallback,
@@ -1828,9 +2269,12 @@ final class PassthroughEngine {
         // PCM: DefaultOutput as before. DoP: AUHAL direct to the
         // hogged device, client format matched to the device format
         // at the carrier rate so no SRC/dither/mixing can intervene.
-        guard let outU = makeUnit(subType: dop ? kAudioUnitSubType_HALOutput
-                                               : kAudioUnitSubType_DefaultOutput) else {
-            cleanup(); return "出力ユニットを作成できませんでした"
+        let (outUnit, outUnitStatus) = makeUnit(
+            subType: dop ? kAudioUnitSubType_HALOutput
+                         : kAudioUnitSubType_DefaultOutput)
+        guard let outU = outUnit else {
+            cleanup()
+            return StartError("出力ユニットを作成できませんでした", osStatus: outUnitStatus)
         }
         outputUnit = outU
         if dop {
@@ -1845,12 +2289,14 @@ final class PassthroughEngine {
                                       UInt32(MemoryLayout<UInt32>.size))
             lilinLog("DoP AUHAL disable input IO: OSStatus \(st)")
         }
-        if setCurrentDevice(outU, output.id, label: "output") != noErr {
-            cleanup(); return "出力デバイスを設定できませんでした（ログ参照）"
+        let outputDeviceStatus = setCurrentDevice(outU, output.id, label: "output")
+        if outputDeviceStatus != noErr {
+            cleanup()
+            return StartError("出力デバイスを設定できませんでした（ログ参照）", osStatus: outputDeviceStatus)
         }
         if dop {
             guard let devFmt = deviceOutputStreamFormat(output.id) else {
-                cleanup(); return "デバイスの出力フォーマットを取得できませんでした（ログ参照）"
+                cleanup(); return StartError("デバイスの出力フォーマットを取得できませんでした（ログ参照）")
             }
             let isFloat: Bool = (devFmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0
             let isInt: Bool = (devFmt.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
@@ -1859,7 +2305,7 @@ final class PassthroughEngine {
             guard devFmt.mFormatID == kAudioFormatLinearPCM,
                   bitsOK, isFloat != isInt else {
                 cleanup()
-                return "DoP非対応のデバイスフォーマットです (bits=\(devFmt.mBitsPerChannel) flags=\(devFmt.mFormatFlags))"
+                return StartError("DoP非対応のデバイスフォーマットです (bits=\(devFmt.mBitsPerChannel) flags=\(devFmt.mFormatFlags))")
             }
             // Integer virtual format (the normal case after the
             // physical format was set integer in startTapDoP): the
@@ -1888,7 +2334,7 @@ final class PassthroughEngine {
                                       kAudioUnitScope_Input, 0, &outFmt,
                                       UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
             lilinLog("DoP AUHAL set client format (\(Int(output.sampleRate))Hz \(isFloat ? "f32" : "s32") \(dopNonInterleaved ? "non-interleaved" : "interleaved")): OSStatus \(st)")
-            if st != noErr { cleanup(); return "DoP出力フォーマットを設定できませんでした [OSStatus \(st)]" }
+            if st != noErr { cleanup(); return StartError("DoP出力フォーマットを設定できませんでした [OSStatus \(st)]", osStatus: st) }
             var readFmt = AudioStreamBasicDescription()
             var readSz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             st = AudioUnitGetProperty(outU, kAudioUnitProperty_StreamFormat,
@@ -1896,7 +2342,8 @@ final class PassthroughEngine {
             lilinLog("DoP AUHAL client format read-back: rate=\(readFmt.mSampleRate) ch=\(readFmt.mChannelsPerFrame) flags=\(readFmt.mFormatFlags) bits=\(readFmt.mBitsPerChannel): OSStatus \(st)")
             guard st == noErr, abs(readFmt.mSampleRate - output.sampleRate) < 1.0,
                   readFmt.mChannelsPerFrame == 2 else {
-                cleanup(); return "DoP出力フォーマットがキャリアレートになりませんでした（ログ参照）"
+                cleanup()
+                return StartError("DoP出力フォーマットがキャリアレートになりませんでした（ログ参照）", osStatus: st == noErr ? nil : st)
             }
             // Bound the render callback slice to our scratch size.
             var maxFrames: UInt32 = 4096
@@ -1914,9 +2361,12 @@ final class PassthroughEngine {
                                       kAudioUnitScope_Input, 0, &outFmt,
                                       UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
             lilinLog("DefaultOutput set stream format (\(sampleRate)Hz f32 non-interleaved): OSStatus \(st)")
-            if st != noErr { cleanup(); return "出力フォーマットを設定できませんでした [OSStatus \(st)]" }
+            if st != noErr { cleanup(); return StartError("出力フォーマットを設定できませんでした [OSStatus \(st)]", osStatus: st) }
         }
 
+        // passUnretained: same lifetime argument as the
+        // input callback above (engine released only
+        // after stop() disposes both units).
         var outputCb = AURenderCallbackStruct(inputProc: outputRenderCallback,
                                               inputProcRefCon: Unmanaged.passUnretained(self).toOpaque())
         st = AudioUnitSetProperty(outU, kAudioUnitProperty_SetRenderCallback,
@@ -1960,20 +2410,30 @@ final class PassthroughEngine {
         }
 
         st = AudioUnitInitialize(inU); lilinLog("AudioUnitInitialize(input): OSStatus \(st)")
-        if st != noErr { cleanup(); return "入力ユニットの初期化に失敗 [OSStatus \(st)]" }
+        if st != noErr { cleanup(); return StartError("入力ユニットの初期化に失敗 [OSStatus \(st)]", osStatus: st) }
         st = AudioUnitInitialize(outU); lilinLog("AudioUnitInitialize(output): OSStatus \(st)")
-        if st != noErr { cleanup(); return "出力ユニットの初期化に失敗 [OSStatus \(st)]" }
+        if st != noErr { cleanup(); return StartError("出力ユニットの初期化に失敗 [OSStatus \(st)]", osStatus: st) }
         st = AudioOutputUnitStart(outU); lilinLog("AudioOutputUnitStart(output): OSStatus \(st)")
-        if st != noErr { cleanup(); return "出力の開始に失敗 [OSStatus \(st)]" }
+        if st != noErr { cleanup(); return StartError("出力の開始に失敗 [OSStatus \(st)]", osStatus: st) }
         st = AudioOutputUnitStart(inU); lilinLog("AudioOutputUnitStart(input): OSStatus \(st)")
-        if st != noErr { cleanup(); return "入力の開始に失敗 [OSStatus \(st)]" }
+        if st != noErr { cleanup(); return StartError("入力の開始に失敗 [OSStatus \(st)]", osStatus: st) }
 
         running = true
         lilinLog("passthrough running (raw AU)")
-        onStateChange?()
+        onStateChange?(makeStateSnapshot())
         return nil
     }
 
+    // Stop/uninitialize/dispose both units. This is what
+    // makes the passUnretained render callbacks safe
+    // (v0.4.64, judgement item 3): once a unit is stopped
+    // and disposed it can no longer invoke its callback,
+    // so after cleanup() returns nothing can call into
+    // this engine from an IO thread. The startPipeline
+    // failure paths call cleanup() before returning, and stop()
+    // calls it before the fail-silent device restore;
+    // the engine itself is released only after stop()
+    // (see deinit).
     private func cleanup() {
         if let u = inputUnit { AudioOutputUnitStop(u); AudioUnitUninitialize(u); AudioComponentInstanceDispose(u); inputUnit = nil }
         if let u = outputUnit { AudioOutputUnitStop(u); AudioUnitUninitialize(u); AudioComponentInstanceDispose(u); outputUnit = nil }
@@ -2081,6 +2541,9 @@ final class PassthroughEngine {
     // wait is synchronous, since the process (and with it the
     // mute guard) is about to disappear.
     func stop(fromTransition: Bool = false, forQuit: Bool = false) {
+        // Land any coalesced PCM volume save before the
+        // transition/quit sequence reads or rewrites it.
+        flushPendingPCMVolumeSave()
         var needsGuard = false
         if running || dopActive {
             if dopActive {
@@ -2135,10 +2598,16 @@ final class PassthroughEngine {
             // into the verified volume.
             unregisterDeviceAliveListener()
             if dopDeviceID != 0 {
+                // Return discarded: the post-format
+                // re-check below re-zeroes if the volume
+                // came back, hog is released only while
+                // zeroed/muted, and restoreDoPDeviceVolume
+                // verifies the target by read-back before
+                // unmuting.
                 _ = zeroDeviceVolume(
                     dopDeviceID, label: "DoP exit")
                 if dopPriorRate > 0 && abs(dopPriorRate - dopCarrierRate) > 1.0 {
-                    if !setDeviceNominalSampleRate(dopDeviceID, dopPriorRate) {
+                    if !setDeviceNominalSampleRate(dopDeviceID, dopPriorRate).ok {
                         lilinLog("DoP: WARNING failed to restore device \(dopDeviceID) rate to \(dopPriorRate)Hz")
                     }
                 }
@@ -2174,6 +2643,11 @@ final class PassthroughEngine {
                 // device is zeroed and muted at this point, so
                 // releasing hog cannot blast (v0.4.12).
                 if dopHogHeld {
+                    // Return discarded: setDeviceHogMode
+                    // read-back-verifies and logs the owner;
+                    // the device is zeroed/muted here, so a
+                    // failed release cannot blast, and the
+                    // restore below still verifies volume.
                     _ = setDeviceHogMode(dopDeviceID, owner: -1)
                     dopHogHeld = false
                     lilinLog("safety guard: DoP exit hog released with device volume zero/muted")
@@ -2208,7 +2682,7 @@ final class PassthroughEngine {
                 scheduleEndTransitionGuard()
             }
         }
-        onStateChange?()
+        onStateChange?(makeStateSnapshot())
     }
 
     // Called from the input unit's IO thread: pull frames and push to the ring.
@@ -2216,21 +2690,21 @@ final class PassthroughEngine {
                                _ inTimeStamp: UnsafePointer<AudioTimeStamp>,
                                _ inBusNumber: UInt32, _ inNumberFrames: UInt32,
                                _ ioData: UnsafeMutablePointer<AudioBufferList>?) -> OSStatus {
-        guard let unit = inputUnit, let ring = ring, let scratch = scratch else { return noErr }
+        guard let unit = inputUnit, let ring = ring,
+              let inputScratch = inputScratch,
+              let inputInterleaved = inputInterleaved,
+              let inputBufferList = inputBufferList else { return noErr }
         let frames = min(Int(inNumberFrames), scratchFrames)
         var flags = ioActionFlags.pointee
         let numBuffers = inputNonInterleaved ? 2 : 1
-        let ablByteSize = MemoryLayout<AudioBufferList>.size + (numBuffers - 1) * MemoryLayout<AudioBuffer>.size
-        guard let raw = malloc(ablByteSize) else { return noErr }
-        defer { free(raw) }
-        let ablPtr = raw.bindMemory(to: AudioBufferList.self, capacity: 1)
+        let ablPtr = inputBufferList.bindMemory(to: AudioBufferList.self, capacity: 1)
         let abl = UnsafeMutableAudioBufferListPointer(ablPtr)
         abl.count = numBuffers
         if inputNonInterleaved {
-            abl[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: scratch)
-            abl[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: scratch.advanced(by: scratchFrames))
+            abl[0] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: inputScratch)
+            abl[1] = AudioBuffer(mNumberChannels: 1, mDataByteSize: UInt32(frames * 4), mData: inputScratch.advanced(by: scratchFrames))
         } else {
-            abl[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 8), mData: scratch)
+            abl[0] = AudioBuffer(mNumberChannels: 2, mDataByteSize: UInt32(frames * 8), mData: inputScratch)
         }
         inputCallbackCount += 1
         let st = AudioUnitRender(unit, &flags, inTimeStamp, inBusNumber, UInt32(frames), ablPtr)
@@ -2246,12 +2720,15 @@ final class PassthroughEngine {
         }
         totalInFrames += frames
         if inputNonInterleaved {
-            var inter = [Float](repeating: 0, count: frames * 2)
-            let ch0 = scratch, ch1 = scratch.advanced(by: scratchFrames)
-            for i in 0..<frames { inter[i * 2] = ch0[i]; inter[i * 2 + 1] = ch1[i] }
-            inter.withUnsafeBufferPointer { ring.write($0.baseAddress!, frames: frames) }
+            let ch0 = inputScratch
+            let ch1 = inputScratch.advanced(by: scratchFrames)
+            for i in 0..<frames {
+                inputInterleaved[i * 2] = ch0[i]
+                inputInterleaved[i * 2 + 1] = ch1[i]
+            }
+            ring.write(inputInterleaved, frames: frames)
         } else {
-            ring.write(scratch, frames: frames)
+            ring.write(inputScratch, frames: frames)
         }
         return noErr
     }
@@ -2263,20 +2740,29 @@ final class PassthroughEngine {
         if dopActive {
             return pushOutputDoP(ioData, inNumberFrames)
         }
-        let frames = Int(inNumberFrames)
+        // Cap at the scratch capacity (the DoP and input paths
+        // already cap): a larger request must not read or write
+        // past the allocation. Any remainder of the AU buffer
+        // beyond the cap is zeroed in the fill below.
+        let frames = min(Int(inNumberFrames), scratchFrames)
         guard let ring = ring, let outRing = outRing, let scratch = scratch,
               let dsp = dsp, let dspIn = dspIn, let dspOut = dspOut else {
-            silence(ioData, frames: frames); return noErr
+            silence(ioData); return noErr
         }
-        while outRing.available < frames && ring.available >= 128 {
-            if ring.read(into: dspIn, frames: 128) < 128 { break }
+        while outRing.available < frames && ring.available >= LilinDSP.blockFrames {
+            if ring.read(into: dspIn, frames: LilinDSP.blockFrames) < LilinDSP.blockFrames { break }
             dsp.processBlock(input: dspIn, output: dspOut)
-            outRing.write(dspOut, frames: 128)
+            outRing.write(dspOut, frames: LilinDSP.blockFrames)
         }
         let got = outRing.read(into: scratch, frames: frames)
         totalOutFrames += got
         heartbeatCount += 1
-        if heartbeatCount % 500 == 0 {
+        // Heartbeat thinned 10x (v0.4.64, judgement
+        // item 6): steady-state diagnostics only, and
+        // each line is file I/O queued from the IO
+        // thread. Underrun/render-error logs keep their
+        // own (rarer) cadence.
+        if heartbeatCount % 5000 == 0 {
             lilinLog("heartbeat: in=\(totalInFrames) out=\(totalOutFrames) ring=\(ring.available) outRing=\(outRing.available) dspBlocks=\(dsp.processedBlocks) inCallbacks=\(inputCallbackCount) renderErrors=\(renderErrorCount)")
         }
         if got < frames {
@@ -2289,12 +2775,29 @@ final class PassthroughEngine {
         }
         let abl = UnsafeMutableAudioBufferListPointer(ioData)
         if abl.count >= 2 {
-            let l = abl[0].mData!.assumingMemoryBound(to: Float.self)
-            let r = abl[1].mData!.assumingMemoryBound(to: Float.self)
+            guard let lData = abl[0].mData, let rData = abl[1].mData,
+                  abl[0].mDataByteSize >= UInt32(frames * 4),
+                  abl[1].mDataByteSize >= UInt32(frames * 4) else {
+                silence(ioData); return noErr
+            }
+            let l = lData.assumingMemoryBound(to: Float.self)
+            let r = rData.assumingMemoryBound(to: Float.self)
             for i in 0..<frames { l[i] = scratch[i * 2]; r[i] = scratch[i * 2 + 1] }
+            // Zero any part of the requested slice past the cap.
+            let capacity = min(Int(inNumberFrames),
+                               Int(abl[0].mDataByteSize) / 4,
+                               Int(abl[1].mDataByteSize) / 4)
+            for i in frames..<capacity { l[i] = 0; r[i] = 0 }
         } else if abl.count == 1 {
-            let d = abl[0].mData!.assumingMemoryBound(to: Float.self)
+            guard let data = abl[0].mData,
+                  abl[0].mDataByteSize >= UInt32(frames * 8) else {
+                silence(ioData); return noErr
+            }
+            let d = data.assumingMemoryBound(to: Float.self)
             for i in 0..<(frames * 2) { d[i] = scratch[i] }
+            let capacity = min(Int(inNumberFrames) * 2,
+                               Int(abl[0].mDataByteSize) / 4)
+            for i in (frames * 2)..<capacity { d[i] = 0 }
         }
         return noErr
     }
@@ -2310,12 +2813,12 @@ final class PassthroughEngine {
         let frames = min(Int(inNumberFrames), dopScratchFrames)
         guard let ring = ring, let dopRing = dopRing, let dsp = dsp,
               let dspIn = dspIn, let dopScratch = dopScratch else {
-            silence(ioData, frames: frames); return noErr
+            silence(ioData); return noErr
         }
         if !dopIdleOnly {
-            while dopRing.available < frames && ring.available >= 128 {
-                if ring.read(into: dspIn, frames: 128) < 128 { break }
-                for i in 0..<256 {
+            while dopRing.available < frames && ring.available >= LilinDSP.blockFrames {
+                if ring.read(into: dspIn, frames: LilinDSP.blockFrames) < LilinDSP.blockFrames { break }
+                for i in 0..<(LilinDSP.blockFrames * 2) {
                     let a = abs(dspIn[i])
                     if a > dopPeakIn { dopPeakIn = a }
                 }
@@ -2347,8 +2850,11 @@ final class PassthroughEngine {
         }
         totalOutFrames += frames
         heartbeatCount += 1
-        if heartbeatCount % 1000 == 0 {
-            lilinLog("DoP heartbeat: in=\(totalInFrames) out=\(totalOutFrames) ring=\(ring.available) dopRing=\(dopRing.available) dspBlocks=\(dsp.processedBlocks) inCallbacks=\(inputCallbackCount) renderErrors=\(renderErrorCount) underruns=\(underrunCount) peakIn=\(dopPeakIn) agcGain=\(lilin_mac_agc_gain()) dopVolDb=\(dopVolumeDb)")
+        // Thinned 10x like the PCM heartbeat (v0.4.64);
+        // dopPeakIn therefore now peaks over the longer
+        // window between heartbeat lines.
+        if heartbeatCount % 10000 == 0 {
+            lilinLog("DoP heartbeat: in=\(totalInFrames) out=\(totalOutFrames) ring=\(ring.available) dopRing=\(dopRing.available) dspBlocks=\(dsp.processedBlocks) inCallbacks=\(inputCallbackCount) renderErrors=\(renderErrorCount) underruns=\(underrunCount) peakIn=\(dopPeakIn) agcGain=\(lilin_mac_agc_gain())")
             dopPeakIn = 0
         }
         // Fill the AUHAL buffers in the client format. Normal case
@@ -2372,38 +2878,124 @@ final class PassthroughEngine {
             lilinLog("DoP first render callback: frames=\(frames) buffers=\(abl.count) [\(sizesText)] float=\(dopFloatFormat) nonInterleaved=\(dopNonInterleaved) firstFrames=\(firstFramesText)")
         }
         if dopNonInterleaved && abl.count >= 2 {
+            guard let lData = abl[0].mData, let rData = abl[1].mData,
+                  abl[0].mDataByteSize >= UInt32(frames * 4),
+                  abl[1].mDataByteSize >= UInt32(frames * 4) else {
+                silence(ioData); return noErr
+            }
             for ch in 0..<2 {
+                let data = ch == 0 ? lData : rData
                 if dopFloatFormat {
-                    let d = abl[ch].mData!.assumingMemoryBound(to: Float.self)
+                    let d = data.assumingMemoryBound(to: Float.self)
                     for i in 0..<frames {
                         d[i] = Float(dopScratch[i * 2 + ch]) / 2147483648.0
                     }
                 } else {
-                    let d = abl[ch].mData!.assumingMemoryBound(to: Int32.self)
+                    let d = data.assumingMemoryBound(to: Int32.self)
                     for i in 0..<frames { d[i] = dopScratch[i * 2 + ch] }
                 }
             }
         } else if abl.count >= 1 {
+            guard let data = abl[0].mData,
+                  abl[0].mDataByteSize >= UInt32(frames * 8) else {
+                silence(ioData); return noErr
+            }
             if dopFloatFormat {
-                let d = abl[0].mData!.assumingMemoryBound(to: Float.self)
+                let d = data.assumingMemoryBound(to: Float.self)
                 for i in 0..<(frames * 2) {
                     d[i] = Float(dopScratch[i]) / 2147483648.0
                 }
             } else {
-                let d = abl[0].mData!.assumingMemoryBound(to: Int32.self)
+                let d = data.assumingMemoryBound(to: Int32.self)
                 for i in 0..<(frames * 2) { d[i] = dopScratch[i] }
+            }
+        }
+        // Cap remainder (v0.4.69): frames is capped at the
+        // scratch capacity above, so a request beyond the cap
+        // (practically unreachable: the maximum frame size is
+        // 4096) would leave the rest of the AU buffer holding
+        // stale frames from a previous callback. PCM zeroes
+        // its remainder (v0.4.62); DoP must not zero, since
+        // zeros break the marker pattern and drop DSD lock,
+        // so fill with idle frames instead, marker phase
+        // synced to the last frame played above and continuing
+        // across chunks. Generated in scratch-sized chunks
+        // reusing dopScratch, free now that the main fill has
+        // been copied out.
+        let requested = Int(inNumberFrames)
+        if requested > frames && frames > 0 {
+            var capacity = frames
+            if dopNonInterleaved && abl.count >= 2 {
+                capacity = min(requested,
+                               Int(abl[0].mDataByteSize) / 4,
+                               Int(abl[1].mDataByteSize) / 4)
+            } else if abl.count >= 1 {
+                capacity = min(requested,
+                               Int(abl[0].mDataByteSize) / 8)
+            }
+            if capacity > frames {
+                dopCapFillCount += 1
+                if dopCapFillCount <= 3 || dopCapFillCount % 500 == 0 {
+                    lilinLog("DoP cap remainder x\(dopCapFillCount): requested \(requested) frames, idle-filled \(frames)..<\(capacity)")
+                }
+                dsp.dopSyncMarkerAfter(lastFrame: dopLastFrame)
+                var done = frames
+                while done < capacity {
+                    let chunk = min(capacity - done, dopScratchFrames)
+                    dsp.dopIdle(output: dopScratch, frames: chunk)
+                    if dopNonInterleaved && abl.count >= 2 {
+                        if let lData = abl[0].mData,
+                           let rData = abl[1].mData {
+                            for ch in 0..<2 {
+                                let data = ch == 0 ? lData : rData
+                                if dopFloatFormat {
+                                    let d = data.assumingMemoryBound(to: Float.self)
+                                    for i in 0..<chunk {
+                                        d[done + i] = Float(dopScratch[i * 2 + ch]) / 2147483648.0
+                                    }
+                                } else {
+                                    let d = data.assumingMemoryBound(to: Int32.self)
+                                    for i in 0..<chunk {
+                                        d[done + i] = dopScratch[i * 2 + ch]
+                                    }
+                                }
+                            }
+                        }
+                    } else if abl.count >= 1 {
+                        if let data = abl[0].mData {
+                            if dopFloatFormat {
+                                let d = data.assumingMemoryBound(to: Float.self)
+                                for i in 0..<(chunk * 2) {
+                                    d[done * 2 + i] = Float(dopScratch[i]) / 2147483648.0
+                                }
+                            } else {
+                                let d = data.assumingMemoryBound(to: Int32.self)
+                                for i in 0..<(chunk * 2) {
+                                    d[done * 2 + i] = dopScratch[i]
+                                }
+                            }
+                        }
+                    }
+                    dopLastFrame = dopScratch[(chunk - 1) * 2]
+                    done += chunk
+                }
+                totalOutFrames += capacity - frames
             }
         }
         return noErr
     }
 
-    private func silence(_ ioData: UnsafeMutablePointer<AudioBufferList>, frames: Int) {
+    private func silence(_ ioData: UnsafeMutablePointer<AudioBufferList>) {
         let abl = UnsafeMutableAudioBufferListPointer(ioData)
         for b in abl { if let d = b.mData { memset(d, 0, Int(b.mDataByteSize)) } }
-        _ = frames
     }
 }
 
+// takeUnretainedValue pairs with the passUnretained
+// registrations in startPipeline: safe only under the
+// lifetime invariant documented at deinit/cleanup
+// (engine released solely after stop() has stopped and
+// disposed both units, so no callback outlives it).
 private let inputRenderCallback: AURenderCallback = { refCon, flags, ts, bus, frames, _ in
     let engine = Unmanaged<PassthroughEngine>.fromOpaque(refCon).takeUnretainedValue()
     return engine.pullInput(flags, ts, bus, frames, nil)

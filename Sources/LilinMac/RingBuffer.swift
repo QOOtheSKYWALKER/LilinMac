@@ -1,8 +1,12 @@
 // RingBuffer.swift — lock-protected ring buffers between the
-// AVAudioEngine's device management fought us (input format stayed empty,
-// output device property was rejected), so this talks to the HAL directly:
+// input and output IO threads:
 //   AUHAL (input, Process Tap aggregate) -> ring buffer -> DSP
 //     -> DefaultOutput AU (real device)
+// (AVAudioEngine's device management fought us — input format
+// stayed empty, output device property was rejected — so the
+// engine talks to the HAL directly. The AudioUnit helper
+// functions at the bottom of this file live here for historical
+// reasons; they are used by PassthroughEngine.)
 import Foundation
 import CoreAudio
 import AudioToolbox
@@ -87,16 +91,19 @@ final class RingBufferInt32 {
     func reset() { lock.lock(); writePos = 0; readPos = 0; lock.unlock() }
 }
 
-func makeUnit(subType: OSType) -> AudioUnit? {
+// Returns the unit and the OSStatus of its creation (nil status
+// when no matching component exists), so start failures can
+// propagate the status numerically (see StartError).
+func makeUnit(subType: OSType) -> (unit: AudioUnit?, osStatus: OSStatus?) {
     var desc = AudioComponentDescription(componentType: kAudioUnitType_Output,
                                          componentSubType: subType,
                                          componentManufacturer: kAudioUnitManufacturer_Apple,
                                          componentFlags: 0, componentFlagsMask: 0)
-    guard let comp = AudioComponentFindNext(nil, &desc) else { return nil }
+    guard let comp = AudioComponentFindNext(nil, &desc) else { return (nil, nil) }
     var unit: AudioUnit?
     let st = AudioComponentInstanceNew(comp, &unit)
     if st != noErr { lilinLog("AudioComponentInstanceNew(subType \(subType)) -> OSStatus \(st)") }
-    return unit
+    return (unit, st == noErr ? nil : st)
 }
 
 func setCurrentDevice(_ unit: AudioUnit, _ deviceID: AudioDeviceID, label: String) -> OSStatus {

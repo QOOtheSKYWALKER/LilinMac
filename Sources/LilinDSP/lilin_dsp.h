@@ -17,6 +17,15 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* DSP block size and the fixed input/output buffer offsets in
+ * lilin_memory(). Single source of truth for the C core, the
+ * Mac glue and the Swift side (this header is also the Swift
+ * bridging header, and these plain integer macros import into
+ * Swift as constants; v0.4.64, judgement item 5). The four
+ * buffers are spaced LILIN_BLOCK_CHANNEL_BYTES apart
+ * (128 frames * sizeof(float) = 512). */
+#define LILIN_BLOCK_FRAMES        128
+#define LILIN_BLOCK_CHANNEL_BYTES 512
 #define LILIN_INPUT_L   8192
 #define LILIN_INPUT_R   8704
 #define LILIN_OUTPUT_L  9216
@@ -48,6 +57,14 @@ int32_t lilin_bit_capture_count(void); // bits per channel captured
 // modulator at half amplitude (density 0.75), not 100% (density
 // pinned at 1.0, which overdrives the DAC's DSD path).
 void lilin_set_input_scale(float scale);
+
+// Unified core AGC (v0.4.55): modes 0=off, 1=standard, 2=leveling
+// live in the core, shared with player/extension.
+void lilin_set_agc_mode(int32_t mode);
+void lilin_agc_reset(void);
+void lilin_agc_guard(void);
+void lilin_agc_set_sample_rate(float sr);
+float lilin_agc_gain(void);
 
 // Mac glue API (lilin_glue_mac.c). oversample is the OSR multiplier
 // relative to the 44.1/48 kHz base family (64 / 128 / 256), exactly as
@@ -94,10 +111,11 @@ void lilin_mac_set_agc_mode(int32_t mode);   // 0=off, 1=standard, 2=leveling
 // post-decimation makeup x1.8 (net -0.92 dB). The legacy drive
 // 1.0 let the AGC expansion push the modulator past full scale,
 // engaging the state clamp constantly; its error pulses were the
-// PCM click noise (native/decimation_click_report.md). Drive 0.5
-// cuts that HF residue by ~29 dB and the user confirmed the
-// noise gone, so the v0.4.13 A/B toggle was removed. PCM output
-// is no longer bit-identical to player v10 (expected). DoP
+// PCM click noise (offline measurement; records in the Lilin
+// repository, not in this one). Drive 0.5 cuts that HF residue
+// by ~29 dB and the user confirmed the noise gone, so the
+// v0.4.13 A/B toggle was removed. PCM output is not
+// bit-identical to the player/extension path (expected). DoP
 // output is unaffected. Input samples are sanitized (non-finite
 // -> 0) and recursive AGC/leveling state is guarded against
 // non-finite latching (v0.4.14 insurance).
@@ -117,7 +135,5 @@ void lilin_mac_begin_pcm_safety_ramp(float initialGain,
                                      float targetGain,
                                      float seconds);
 void lilin_mac_set_pcm_output_gain(float gain, float seconds);
-float lilin_mac_pcm_output_gain(void);
-int32_t lilin_mac_pcm_safety_ramp_active(void);
 
 #endif
