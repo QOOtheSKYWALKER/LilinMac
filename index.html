@@ -22,7 +22,7 @@ a { color: #8a7cf5; }
 <body>
 <main>
 <h1>Lilin<span class="accent">Mac</span></h1>
-<p class="sub">Macの音声をDSDに変換する（v0.4.69）</p>
+<p class="sub">Macの音声をDSDに変換する（v0.4.72）</p>
 <p>Macで再生されるすべての音声に、ΔΣ変調による音響処理を適用する
 メニューバー常駐アプリです。DSD対応DACへはDoP（DSD over PCM）で
 出力できます。音楽アプリもブラウザも、システム全体の音が対象です。</p>
@@ -54,16 +54,15 @@ a { color: #8a7cf5; }
 </ol>
 <img src="assets/permission-dialog.png" alt="初回起動時の許可ダイアログ">
 <p>音声を録音・保存することはありません。処理して再生するだけです。
-macOS 14.2以降が必要です。</p>
+macOS 14.2以降、Apple Silicon（M1以降）が必要です。</p>
 <p>更新するときは、新しいZIPの中の <code>LilinMac.app</code> で
 古いものを置き換えてください。ad-hoc署名のため、置き換え後に
 オーディオキャプチャの再許可が必要な場合があります。</p>
-<p>同梱アプリはビルドしたMacのアーキテクチャ向けの
-単一アーキテクチャです。お使いのMacで起動できない場合は、
-ソースからビルドしてください。</p>
+<p>同梱アプリはApple Silicon（M1以降）向けです。Intel Macでは
+起動せず、動作もサポート対象外です。</p>
 <h3>ソースからビルドする場合</h3>
 <p>Command Line Tools があればビルドできます（Xcode不要）。
-macOS 14.2以降が必要です。</p>
+macOS 14.2以降、Apple Silicon（M1以降）が必要です。</p>
 <pre>bash build_app.sh</pre>
 <h2>使い方</h2>
 <p>メニューバーの音符アイコンをクリックするとメニューが開きます。

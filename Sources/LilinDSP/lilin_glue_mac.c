@@ -322,6 +322,19 @@ static void guard_recursive_state(void) {
     lilin_agc_guard();
 }
 
+// Block-length guard (v0.4.70, third-party review item 5):
+// the input/output buffers hold LILIN_BLOCK_FRAMES frames per
+// channel, so a len above that would read/write past them
+// (the reviewer measured len=256 overwriting the input
+// buffer). Swift always passes exactly one block, so this
+// never triggers in practice; it mirrors the web core's
+// len > 128 truncation and makes the glue safe on its own.
+static int32_t clamp_block_len(int32_t len) {
+    if (len < 0) return 0;
+    if (len > LILIN_BLOCK_FRAMES) return LILIN_BLOCK_FRAMES;
+    return len;
+}
+
 static void process_internal(int32_t len) {
     sanitize_input(len);
     guard_recursive_state();
@@ -330,6 +343,7 @@ static void process_internal(int32_t len) {
 }
 
 void lilin_mac_process(int32_t len) {
+    len = clamp_block_len(len);
     // Permanent PCM drive 0.5 + makeup x1.8 (v0.4.14; see the
     // PCM_DRIVE_SCALE comment above). The makeup is a constant
     // per-sample multiply (the v0.4.13 toggle ramp evaluated
@@ -410,6 +424,7 @@ static int32_t dop_pack(int32_t *out, int32_t frames,
 
 int32_t lilin_mac_process_dop(int32_t len, int32_t *out,
                               int32_t maxFrames) {
+    len = clamp_block_len(len);
     // Modulator-domain volume: 0 dB -> scale 0.5 (DSD reference,
     // 50% modulation); -60 dB -> scale 0.0005.
     double target = 0.5 * pow(10.0,

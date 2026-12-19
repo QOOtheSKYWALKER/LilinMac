@@ -8,6 +8,24 @@
 import AppKit
 import CoreAudio
 import AudioToolbox
+import IOKit
+import IOKit.pwr_mgt
+
+// IOKit system-power message types (v0.4.71, third-party
+// review item 2). The kIOMessage... names in IOMessage.h are
+// C macros (iokit_common_msg(...)), which Swift does not
+// import, so the values are spelled out here. They are the
+// stable wire values from IOMessage.h:
+//   kIOMessageCanSystemSleep    0xe0000270
+//   kIOMessageSystemWillSleep   0xe0000280
+//   kIOMessageSystemWillNotSleep 0xe0000290
+//   kIOMessageSystemHasPoweredOn 0xe0000300
+//   kIOMessageSystemWillPowerOn 0xe0000320
+private let ioMessageCanSystemSleep: UInt32 = 0xe0000270
+private let ioMessageSystemWillSleep: UInt32 = 0xe0000280
+private let ioMessageSystemWillNotSleep: UInt32 = 0xe0000290
+private let ioMessageSystemHasPoweredOn: UInt32 = 0xe0000300
+private let ioMessageSystemWillPowerOn: UInt32 = 0xe0000320
 
 // MARK: - CoreAudio device helpers
 
@@ -119,6 +137,56 @@ func setSystemDefaultOutputDevice(_ deviceID: AudioDeviceID) -> Bool {
     }
     lilinLog("set system default output to device \(deviceID): OSStatus \(st), read-back \(readBack)")
     return st == noErr && readBack == deviceID
+}
+
+// Detach HAL notifications from the main run loop (v0.4.72,
+// third-party review item 3). By default the HAL attaches its
+// system notification handlers to the process's main run loop.
+// That is a poor fit here: before sleep and on quit the main
+// thread blocks in done.wait() while the engine queue performs
+// the synchronous staircase descent (hog release, rate/format
+// restore, volume restore), so any HAL work that needs the
+// main run loop to turn would stall behind that wait -- the
+// main thread waiting for the engine queue, the engine queue
+// waiting for a notification only main can deliver. No such
+// stall has been observed (sleep descent and quit complete
+// every time), so this closes a structural hazard, not a
+// known bug. Setting kAudioHardwarePropertyRunLoop to NULL
+// makes the HAL create and manage its own notification
+// thread, as it did before macOS 10.6.
+//
+// Listener delivery does not change: every property listener
+// in this app is a block listener registered with an explicit
+// dispatch queue -- system-default-output, volume-key/mute
+// and volume-display watchers on main (AppDelegate), PCM
+// volume/rate and DoP device-alive listeners on the engine
+// queue (PassthroughEngine) -- and those queues, not the HAL
+// run loop, decide where each block runs. This only moves
+// the HAL's own internal notification handling off main.
+//
+// Called first in applicationDidFinishLaunching, before any
+// device enumeration, listener registration or pipeline
+// start. Failure is not fatal: log it and continue with the
+// previous main-run-loop behavior.
+func configureHALNotificationThread() {
+    var address = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyRunLoop,
+        mScope: kAudioObjectPropertyScopeGlobal, mElement: 0)
+    // The property value is a CFRunLoopRef; NULL asks the HAL
+    // to use its own notification thread. Pass a nil raw
+    // pointer (same pointer-sized NULL bytes) rather than a
+    // CFRunLoop? variable, whose address Swift warns about
+    // because the optional may contain an object reference.
+    var nullRunLoop: UnsafeMutableRawPointer? = nil
+    let st = AudioObjectSetPropertyData(
+        AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+        UInt32(MemoryLayout<UnsafeMutableRawPointer?>.size),
+        &nullRunLoop)
+    if st == noErr {
+        lilinLog("hal: kAudioHardwarePropertyRunLoop set to NULL (HAL notifications on its own thread): OSStatus \(st)")
+    } else {
+        lilinLog("hal: WARNING failed to set kAudioHardwarePropertyRunLoop to NULL: OSStatus \(st); HAL notifications stay on the main run loop")
+    }
 }
 
 // Selectable nominal sample rates of a device, ascending, de-duplicated.
@@ -981,6 +1049,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var launchTargetLayer: Layer = .pcm
     private var layerBeforeSleep: Layer = .off
     private var preSleepDeviceUID: String?
+    // IOKit system-power registration (v0.4.71, third-party
+    // review item 2). NSWorkspace.willSleepNotification does
+    // not hold sleep until its handler returns, so the
+    // synchronous DoP -> PCM descent in that handler had no
+    // completion guarantee: the sleep boundary could cut it
+    // off with hog mode / tap state half-descended, which is
+    // one candidate for the state CoreAudio then refuses to
+    // reconnect from this process after wake (OSStatus 35).
+    // IORegisterForSystemPower closes that hole: the system
+    // waits for IOAllowPowerChange (up to a 30 s timeout)
+    // before sleeping, so acknowledging only after the
+    // descent finishes guarantees the descent completes.
+    // The NSWorkspace observers stay: didWake still drives
+    // the wake-reconnect sequence (unchanged), and the
+    // willSleep observer is a fallback if IOKit registration
+    // ever fails. prepareForSleep is idempotent per sleep
+    // cycle, so whichever notification arrives first does
+    // the descent and the other one just logs and, on the
+    // IOKit side, acknowledges. Even if NSWorkspace fires
+    // first and blocks the main run loop in the descent,
+    // the IOKit acknowledgement cannot be sent until the
+    // main run loop turns again, so sleep is still held
+    // until the descent is done.
+    private var powerRootPort: io_connect_t = 0
+    private var powerNotificationPort: IONotificationPortRef?
+    private var powerNotifier: io_object_t = 0
+    private var sleepDescentDone = false
     // Wake reconnect sequence (v0.4.56, user design): after
     // waking in the DoP layer, stay at PCM for 30 s (toggles
     // remain operable; operating one cancels the sequence),
@@ -1006,6 +1101,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var volumeKeyOwnWrite = false
     private var volumeKeyLastScalar: Float32 = 0
     private var muteKeyListener: AudioObjectPropertyListenerBlock?
+    // Termination signals (v0.4.70, third-party review item 1):
+    // SIGTERM/SIGHUP/SIGINT used to kill the process without
+    // applicationWillTerminate, so a DoP session ended that way
+    // (kill from a terminal, logout force-quit, OS shutdown
+    // request) left the DAC pinned at unity volume; the next
+    // Lilin-less use of that DAC would blast at maximum. The
+    // sources below route those signals into the normal quit
+    // path, whose synchronous staircase descent restores the
+    // device volume before exit. SIGKILL and crashes cannot
+    // be caught; those still rely on the next-launch pending
+    // volume restore. No LaunchAgent/KeepAlive: the app stays
+    // a plain menu app the user starts and quits at will.
+    private var terminationSignalSources: [DispatchSourceSignal] = []
+    private var terminationSignalReceived = false
     // Volume/mute display watcher (v0.4.63): while not in
     // DoP, the selected device's volume/mute properties are
     // watched so external changes (volume keys, Audio MIDI
@@ -1355,6 +1464,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // Before any HAL query, listener or pipeline start
+        // (v0.4.72, review item 3).
+        configureHALNotificationThread()
+        registerTerminationSignalHandlers()
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         // Note icon (template image: black in light mode, white in
         // dark mode, dimmed while stopped) instead of text (v0.4.9).
@@ -1440,83 +1553,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // running, and DoP is restored after wake. Since v0.4.56
     // the restore waits 30 s at PCM first (see the wake
     // reconnect sequence below) instead of attempting DoP
-    // during device re-enumeration.
+    // during device re-enumeration. Since v0.4.71 the descent
+    // is additionally registered with IOKit system power
+    // (registerSystemPowerNotifications) so sleep is held
+    // until the descent completes; the NSWorkspace observer
+    // below remains as fallback and for didWake.
     private func registerSleepWakeObservers() {
+        registerSystemPowerNotifications()
         let center = NSWorkspace.shared.notificationCenter
         center.addObserver(forName: NSWorkspace.willSleepNotification,
                            object: nil, queue: .main) { [weak self] _ in
             guard let self = self else { return }
-            // Invalidate any wake-attempt verdict still queued
-            // on main (v0.4.57): if sleep intervenes between
-            // the attempt staircase settling and its verdict,
-            // the post-wake sequence owns the state, not the
-            // stale verdict.
-            self.wakeReconnectGeneration += 1
-            if self.wakeReconnectTimer != nil {
-                // Sleeping again during the countdown: keep
-                // the sequence (pending flag + attempts) and
-                // restart the 30 s wait after the next wake.
-                self.layerBeforeSleep = .dop
-                self.wakeReconnectTimer?.invalidate()
-                self.wakeReconnectTimer = nil
-                self.wakeReconnectSecondsLeft = 0
-                lilinLog("sleep: wake reconnect countdown paused")
-            } else if UserDefaults.standard.bool(
-                forKey: "lilin.wakeReconnectPending") {
-                // A wake-reconnect attempt is in flight (the
-                // countdown timer already fired): either the
-                // PCM leg before the DoP attempt, a deferred
-                // attempt, or a verdict still queued. The
-                // sequence's intent is DoP, so remember DoP
-                // (v0.4.57); remembering the PCM leg's target
-                // would strand the pending flag and attempt
-                // count with no timer to resume them after
-                // wake. The generation bump above drops the
-                // in-flight verdict, and the synchronous
-                // descent below settles at PCM; after wake
-                // the pending sequence resumes with its
-                // attempt count preserved.
-                self.layerBeforeSleep = .dop
-                lilinLog("sleep: wake reconnect attempt in flight; remembering DoP")
-            } else {
-                // Remember where an in-flight transition was
-                // heading (v0.4.57), not the unsettled layer.
-                self.layerBeforeSleep = self.transitionTarget ?? self.layer
-            }
-            self.preSleepDeviceUID = self.wakeReconnectDeviceUID
-                ?? UserDefaults.standard.string(
-                    forKey: "lilin.selectedOutputUID")
-            self.suppressDefaultFollowUntil = Date().addingTimeInterval(3600)
-            lilinLog("sleep: descending from \(self.layerBeforeSleep) before sleep")
-            // Descend only to PCM (v0.4.35), matching the manual
-            // flow that works: DoP off before sleep, PCM layer
-            // stays running across sleep, DoP back on after
-            // wake. Descending to off forced a cold pipeline
-            // start during device re-enumeration, which blocks
-            // and fails (OSStatus 35).
-            // Synchronous (v0.4.57): queued behind any
-            // in-flight staircase on the engine queue and
-            // waited for, so hog/tap are never carried across
-            // the sleep boundary half-descended. Descend-only:
-            // a failed ascent that landed at off must not be
-            // restarted into PCM just before sleeping; the
-            // wake reconnect sequence handles it after wake.
-            if self.layerBeforeSleep == .dop {
-                self.transitionSynchronously(to: .pcm,
-                                             descendOnly: true)
-            } else if self.staircaseInFlight {
-                // Heading for PCM/off: let that staircase
-                // finish before sleeping; its completion
-                // (layer settling, any ascent retry) runs on
-                // main after wake.
-                self.waitForStaircase()
-            }
-            UserDefaults.standard.set(self.layerBeforeSleep.rawValue,
-                                      forKey: "lilin.restoreLayer")
+            lilinLog("sleep: willSleepNotification received (descentDone=\(self.sleepDescentDone))")
+            self.prepareForSleep(source: "nsWorkspace")
         }
         center.addObserver(forName: NSWorkspace.didWakeNotification,
                            object: nil, queue: .main) { [weak self] _ in
             guard let self = self else { return }
+            self.sleepDescentDone = false
             let target = self.layerBeforeSleep
             lilinLog("wake: ascending back to \(target)")
             if target == .dop && self.layer != .dop {
@@ -1545,6 +1599,199 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     Date().addingTimeInterval(5.0)
             }
         }
+    }
+
+    // Pre-sleep descent (v0.4.31 body, extracted v0.4.71).
+    // Idempotent per sleep cycle: the IOKit will-sleep
+    // message and NSWorkspace.willSleepNotification both
+    // land here, and only the first one runs the descent.
+    // sleepDescentDone is reset on wake (didWake only; see
+    // the has-powered-on case for why not there). Main
+    // thread only.
+    private func prepareForSleep(source: String) {
+        if sleepDescentDone {
+            lilinLog("sleep: descent already done for this sleep cycle (source=\(source)); skipping")
+            return
+        }
+        sleepDescentDone = true
+        // Invalidate any wake-attempt verdict still queued
+        // on main (v0.4.57): if sleep intervenes between
+        // the attempt staircase settling and its verdict,
+        // the post-wake sequence owns the state, not the
+        // stale verdict.
+        wakeReconnectGeneration += 1
+        if wakeReconnectTimer != nil {
+            // Sleeping again during the countdown: keep
+            // the sequence (pending flag + attempts) and
+            // restart the 30 s wait after the next wake.
+            layerBeforeSleep = .dop
+            wakeReconnectTimer?.invalidate()
+            wakeReconnectTimer = nil
+            wakeReconnectSecondsLeft = 0
+            lilinLog("sleep: wake reconnect countdown paused")
+        } else if UserDefaults.standard.bool(
+            forKey: "lilin.wakeReconnectPending") {
+            // A wake-reconnect attempt is in flight (the
+            // countdown timer already fired): either the
+            // PCM leg before the DoP attempt, a deferred
+            // attempt, or a verdict still queued. The
+            // sequence's intent is DoP, so remember DoP
+            // (v0.4.57); remembering the PCM leg's target
+            // would strand the pending flag and attempt
+            // count with no timer to resume them after
+            // wake. The generation bump above drops the
+            // in-flight verdict, and the synchronous
+            // descent below settles at PCM; after wake
+            // the pending sequence resumes with its
+            // attempt count preserved.
+            layerBeforeSleep = .dop
+            lilinLog("sleep: wake reconnect attempt in flight; remembering DoP")
+        } else {
+            // Remember where an in-flight transition was
+            // heading (v0.4.57), not the unsettled layer.
+            layerBeforeSleep = transitionTarget ?? layer
+        }
+        preSleepDeviceUID = wakeReconnectDeviceUID
+            ?? UserDefaults.standard.string(
+                forKey: "lilin.selectedOutputUID")
+        suppressDefaultFollowUntil = Date().addingTimeInterval(3600)
+        lilinLog("sleep: descending from \(layerBeforeSleep) before sleep (source=\(source))")
+        // Descend only to PCM (v0.4.35), matching the manual
+        // flow that works: DoP off before sleep, PCM layer
+        // stays running across sleep, DoP back on after
+        // wake. Descending to off forced a cold pipeline
+        // start during device re-enumeration, which blocks
+        // and fails (OSStatus 35).
+        // Synchronous (v0.4.57): queued behind any
+        // in-flight staircase on the engine queue and
+        // waited for, so hog/tap are never carried across
+        // the sleep boundary half-descended. Descend-only:
+        // a failed ascent that landed at off must not be
+        // restarted into PCM just before sleeping; the
+        // wake reconnect sequence handles it after wake.
+        if layerBeforeSleep == .dop {
+            transitionSynchronously(to: .pcm,
+                                    descendOnly: true)
+        } else if staircaseInFlight {
+            // Heading for PCM/off: let that staircase
+            // finish before sleeping; its completion
+            // (layer settling, any ascent retry) runs on
+            // main after wake.
+            waitForStaircase()
+        }
+        UserDefaults.standard.set(layerBeforeSleep.rawValue,
+                                  forKey: "lilin.restoreLayer")
+    }
+
+    // IOKit system-power registration (v0.4.71, third-party
+    // review item 2). The callback is delivered on the main
+    // run loop, same thread as the NSWorkspace observers.
+    // The delegate is retained for the app's lifetime by the
+    // top-level `let delegate`, so passUnretained is safe;
+    // it is deregistered in applicationWillTerminate.
+    private func registerSystemPowerNotifications() {
+        var port: IONotificationPortRef? = nil
+        var notifier: io_object_t = 0
+        let refcon = Unmanaged.passUnretained(self).toOpaque()
+        let rootPort = IORegisterForSystemPower(
+            refcon, &port,
+            { refcon, _, messageType, messageArgument in
+                guard let refcon = refcon else { return }
+                let delegate = Unmanaged<AppDelegate>
+                    .fromOpaque(refcon).takeUnretainedValue()
+                delegate.handleSystemPowerMessage(
+                    messageType, argument: messageArgument)
+            },
+            &notifier)
+        guard rootPort != 0, let port = port else {
+            lilinLog("power: WARNING IORegisterForSystemPower failed (rootPort=\(rootPort)); pre-sleep descent has no completion guarantee, NSWorkspace fallback only")
+            if rootPort != 0 {
+                _ = IODeregisterForSystemPower(&notifier)
+                _ = IOServiceClose(rootPort)
+            }
+            return
+        }
+        powerRootPort = rootPort
+        powerNotificationPort = port
+        powerNotifier = notifier
+        let source = IONotificationPortGetRunLoopSource(port)
+            .takeUnretainedValue()
+        CFRunLoopAddSource(CFRunLoopGetMain(), source,
+                           .commonModes)
+        lilinLog("power: IORegisterForSystemPower registered; sleep will be held until the pre-sleep descent is acknowledged")
+    }
+
+    // System-power messages (v0.4.71). CanSystemSleep and
+    // SystemWillSleep must be acknowledged with
+    // IOAllowPowerChange; the system waits up to 30 s for
+    // the acknowledgement before sleeping anyway.
+    private func handleSystemPowerMessage(
+        _ messageType: UInt32,
+        argument: UnsafeMutableRawPointer?) {
+        switch messageType {
+        case ioMessageCanSystemSleep:
+            // Idle sleep is being considered and may still be
+            // vetoed by another client, so do not descend
+            // here: descending and then not sleeping would
+            // strand the app at PCM with a wake sequence that
+            // never fires. The descent runs on will-sleep,
+            // which follows if sleep actually proceeds.
+            lilinLog("power: kIOMessageCanSystemSleep; allowing (descent waits for will-sleep)")
+            allowPowerChange(argument)
+        case ioMessageSystemWillSleep:
+            // Sleep is now non-abortable and held until we
+            // acknowledge. Run the same synchronous descent
+            // as the NSWorkspace path, then acknowledge, so
+            // hog/tap/volume state is fully settled at PCM
+            // before the sleep boundary (review item 2).
+            let started = Date()
+            lilinLog("power: kIOMessageSystemWillSleep received (descentDone=\(sleepDescentDone)); holding sleep for descent")
+            prepareForSleep(source: "ioKit")
+            let elapsed = Date().timeIntervalSince(started)
+            lilinLog("power: pre-sleep descent finished in \(String(format: "%.2f", elapsed))s; acknowledging sleep")
+            allowPowerChange(argument)
+        case ioMessageSystemWillNotSleep:
+            // An idle-sleep attempt was vetoed. Nothing was
+            // descended (see can-sleep above), nothing to undo.
+            lilinLog("power: kIOMessageSystemWillNotSleep; idle sleep vetoed, no descent was made")
+        case ioMessageSystemWillPowerOn:
+            lilinLog("power: kIOMessageSystemWillPowerOn")
+        case ioMessageSystemHasPoweredOn:
+            // Log only. sleepDescentDone is reset in didWake,
+            // not here: a dark wake can deliver has-powered-on
+            // without the wake-reconnect sequence starting,
+            // and resetting here would let the next will-sleep
+            // re-run prepareForSleep and overwrite
+            // layerBeforeSleep (.dop) with the descended .pcm,
+            // losing the DoP restore on the real wake.
+            lilinLog("power: kIOMessageSystemHasPoweredOn")
+        default:
+            lilinLog("power: unhandled system-power message 0x\(String(messageType, radix: 16))")
+        }
+    }
+
+    private func allowPowerChange(
+        _ argument: UnsafeMutableRawPointer?) {
+        let result = IOAllowPowerChange(
+            powerRootPort, Int(bitPattern: argument))
+        if result != 0 {
+            lilinLog("power: WARNING IOAllowPowerChange returned \(result)")
+        }
+    }
+
+    // Deregistration order per IORegisterForSystemPower
+    // documentation: deregister, destroy the notification
+    // port, then close the root power domain connection.
+    private func deregisterSystemPowerNotifications() {
+        if powerRootPort == 0 { return }
+        _ = IODeregisterForSystemPower(&powerNotifier)
+        if let port = powerNotificationPort {
+            IONotificationPortDestroy(port)
+            powerNotificationPort = nil
+        }
+        _ = IOServiceClose(powerRootPort)
+        powerRootPort = 0
+        powerNotifier = 0
     }
 
     // Post-wake ascent to a non-DoP layer, 5 s after wake.
@@ -2271,6 +2518,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // Route SIGTERM/SIGHUP/SIGINT into the normal quit path
+    // (v0.4.70). DispatchSource delivery requires the default
+    // disposition to be ignored first, otherwise the process
+    // dies before the source fires. Events arrive on the main
+    // queue; NSApp.terminate then runs applicationWillTerminate,
+    // whose synchronous descent (DoP -> PCM -> off, device
+    // volume restored with read-back) is exactly the stop()
+    // sequence a menu quit performs -- no second safety
+    // procedure is invented here. A second signal during the
+    // descent is ignored (the descent is already restoring
+    // volume; SIGKILL remains the escape hatch if it hangs).
+    private func registerTerminationSignalHandlers() {
+        for sig in [SIGTERM, SIGHUP, SIGINT] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(
+                signal: sig, queue: .main)
+            source.setEventHandler { [weak self] in
+                guard let self = self,
+                      !self.terminationSignalReceived else { return }
+                self.terminationSignalReceived = true
+                lilinLog("signal: received \(sig); descending and quitting")
+                NSApp.terminate(nil)
+            }
+            source.resume()
+            terminationSignalSources.append(source)
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         // Descend the staircase on quit (v0.4.29): remember the
         // current layer, walk dop->pcm->off, then close. The
@@ -2297,6 +2572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                       forKey: "lilin.restoreLayer")
             lilinLog("quit: descended from \(layerBeforeQuit); next launch restores it")
         }
+        deregisterSystemPowerNotifications()
         // Log writes are asynchronous; drain the queue so the
         // descent lines above reach the file before exit.
         lilinLogFlush()

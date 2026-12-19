@@ -19,7 +19,7 @@ clang -O3 -ffp-contract=off -arch "$ARCH" -mmacosx-version-min=14.2 \
 clang -O3 -ffp-contract=off -arch "$ARCH" -mmacosx-version-min=14.2 \
     -c Sources/LilinDSP/lilin_glue_mac.c -o lilin_glue_mac.o
 swiftc -O -sdk "$SDK" -target "$ARCH-apple-macosx14.2" \
-    -framework AppKit \
+    -framework AppKit -framework IOKit \
     -framework CoreAudio -framework AudioToolbox \
     -import-objc-header Sources/LilinDSP/lilin_dsp.h \
     -o LilinMac.bin \
