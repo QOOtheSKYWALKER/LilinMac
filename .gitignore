@@ -1,0 +1,10 @@
+# Build products (build_app.sh)
+# LilinMac.app/ is intentionally NOT ignored: the built app is
+# distributed in the repository (Download ZIP).
+LilinMac.bin
+*.o
+
+# Local log (never push)
+LilinMac.log
+
+.DS_Store
