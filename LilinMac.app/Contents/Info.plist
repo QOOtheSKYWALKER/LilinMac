@@ -9,9 +9,16 @@
     <key>CFBundleIdentifier</key>
     <string>com.qoo.lilinmac</string>
     <key>CFBundleVersion</key>
-    <string>0.4.86</string>
+    <string>0.5.1</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.4.86</string>
+    <string>0.5.1</string>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>ja</string>
+    </array>
     <key>CFBundleExecutable</key>
     <string>LilinMac</string>
     <key>CFBundleIconFile</key>
@@ -25,9 +32,9 @@
     <key>LSUIElement</key>
     <true/>
     <key>NSAudioCaptureUsageDescription</key>
-    <string>LilinMac はシステム音声に音響処理を適用して再生するために、Process Tapによるオーディオキャプチャを使用します。音声を録音・保存することはありません。</string>
+    <string>LilinMac uses Process Tap audio capture to apply audio processing to system audio and play it back. Audio is never recorded or saved.</string>
     <key>NSMicrophoneUsageDescription</key>
-    <string>LilinMac はシステム音声を取得して処理・再生するためにオーディオ入力を使用します。マイクの音声を録音することはありません。</string>
+    <string>LilinMac uses audio input to capture system audio for processing and playback. Microphone audio is never recorded.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>

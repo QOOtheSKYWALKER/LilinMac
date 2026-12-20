@@ -1,0 +1,4 @@
+/* Permission-dialog usage descriptions (v0.5.0). */
+
+"NSAudioCaptureUsageDescription" = "LilinMac はシステム音声に音響処理を適用して再生するために、Process Tapによるオーディオキャプチャを使用します。音声を録音・保存することはありません。";
+"NSMicrophoneUsageDescription" = "LilinMac はシステム音声を取得して処理・再生するためにオーディオ入力を使用します。マイクの音声を録音することはありません。";

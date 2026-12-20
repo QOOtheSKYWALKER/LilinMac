@@ -11,6 +11,18 @@ import AudioToolbox
 import IOKit
 import IOKit.pwr_mgt
 
+// Localization (v0.5.0): UI strings live in
+// Resources/<lang>.lproj/Localizable.strings under semantic
+// keys; the language follows the OS setting (including the
+// per-app language setting) and English is the fallback
+// (CFBundleDevelopmentRegion). Logs stay English on purpose:
+// they are for diagnosis and support. Device-detection
+// strings (e.g. speaker names) are not UI text and are not
+// localized.
+func L(_ key: String) -> String {
+    NSLocalizedString(key, comment: "")
+}
+
 // IOKit system-power message types (v0.4.71, third-party
 // review item 2). The kIOMessage... names in IOMessage.h are
 // C macros (iokit_common_msg(...)), which Swift does not
@@ -144,7 +156,7 @@ func setSystemDefaultOutputDevice(_ deviceID: AudioDeviceID) -> Bool {
 // system notification handlers to the process's main run loop.
 // That is a poor fit here: before sleep and on quit the main
 // thread blocks in done.wait() while the engine queue performs
-// the synchronous staircase descent (hog release, rate/format
+// the synchronous transition descent (hog release, rate/format
 // restore, volume restore), so any HAL work that needs the
 // main run loop to turn would stall behind that wait -- the
 // main thread waiting for the engine queue, the engine queue
@@ -1220,6 +1232,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // of this process is still poisoned in that case, even
     // though the failed build itself settled at Off.
     private var lastStartErrorWas35 = false
+    // Whether the last start failure may be repeated by
+    // the ascent retry (v0.5.1; see StartError.retryable).
+    // Reset at every transition and set by
+    // startTapPassthrough from the failure itself, so
+    // finishTransition never keys the retry on a stale
+    // verdict from an earlier start.
+    private var lastStartErrorRetryable = true
     private var volumeKeyDeviceID: AudioDeviceID = 0
     private var volumeKeyListener: AudioObjectPropertyListenerBlock?
     private var volumeKeyOwnWrite = false
@@ -1232,7 +1251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // request) left the DAC pinned at unity volume; the next
     // Lilin-less use of that DAC would blast at maximum. The
     // sources below route those signals into the normal quit
-    // path, whose synchronous staircase descent restores the
+    // path, whose synchronous transition descent restores the
     // device volume before exit. SIGKILL and crashes cannot
     // be caught; those still rely on the next-launch pending
     // volume restore. No LaunchAgent/KeepAlive: the app stays
@@ -1316,9 +1335,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // engine sync only before sleep and on quit, where the
     // descent must be finished before returning. UI state
     // (layer, lock, menu) is settled on main in
-    // finishTransition after the staircase completes.
+    // finishTransition after the transition completes.
     private let engineQueue = DispatchQueue(label: "lilin.engine")
-    // True while a staircase block executes on the engine
+    // True while a transition block executes on the engine
     // queue (main-thread flag; set before dispatch, cleared
     // in finishTransition).
     private var transitionWorkInFlight = false
@@ -1329,21 +1348,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var transitionTarget: Layer?
     // Engine-queue copy of the layer, read/written only on
     // the engine queue: a synchronous descent queued behind
-    // an in-flight staircase starts from wherever that
-    // staircase landed, even though the main-thread layer
+    // an in-flight transition starts from wherever that
+    // transition landed, even though the main-thread layer
     // has not been settled yet. The DoP-fallback handler
     // re-syncs it through the queue.
     private var engineLayer: Layer = .off
-    // DoP-device disconnect noticed mid-staircase, replayed
-    // by finishTransition once the staircase settles.
+    // DoP-device disconnect noticed mid-transition, replayed
+    // by finishTransition once the transition settles.
     private var pendingDoPFallbackMessage: String?
     // Engine state snapshot for the menu (v0.4.59,
     // multithreading phase 3): menu construction and the
     // status icon read only this main-thread copy, never the
-    // engine's live fields, so a rebuild during a staircase
+    // engine's live fields, so a rebuild during a transition
     // cannot catch a half-finished transition and flicker.
     // Updated at settled points only: finishTransition
-    // (snapshot captured on the engine queue at staircase
+    // (snapshot captured on the engine queue at transition
     // end), onStateChange notifications, after synchronous
     // main-thread restarts / mute, and the delayed refresh
     // after a start. Lightweight setters (exciter, AGC, DoP
@@ -1360,12 +1379,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // User settings (UserDefaults). Defaults match production:
     // oversample ×128, exciter 0.1, AGC standard.
     private let oversampleOptions = [64, 128, 256]
-    private let oversampleLabels = ["×64（2.82 MHz）", "×128（5.64 MHz）", "×256（11.29 MHz）"]
+    private var oversampleLabels: [String] {
+        [L("option.oversample64"), L("option.oversample128"),
+         L("option.oversample256")]
+    }
     private let exciteOptions: [Float] = [0.0, 0.10, 0.20]
     // Labels renamed v0.4.11: 0.1 = 標準, 0.2 = 強 (values and
     // the persisted setting are unchanged).
-    private let exciteLabels = ["オフ", "標準", "強"]
-    private let agcLabels = ["オフ", "標準", "レベリング"] // mode 0/1/2
+    private var exciteLabels: [String] {
+        [L("option.off"), L("option.standard"), L("option.strong")]
+    }
+    private var agcLabels: [String] { // mode 0/1/2
+        [L("option.off"), L("option.standard"), L("option.leveling")]
+    }
     private var oversample = 128
     private var excite: Float = 0.10
     private var agcMode = 1
@@ -1431,6 +1457,52 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    // Keep the Lilin-on return layer consistent with the
+    // selected device (v0.5.1). lastOnLayer can remember
+    // DoP from a DAC session while the selection has since
+    // moved to a device without a DoP carrier (DAC
+    // unplugged while Lilin was off, launch or default
+    // follow landing on the speakers): the menu then
+    // shows DSD off / unsupported, yet Lilin-on still
+    // tried to build DoP there, failed, and -- with the
+    // DSD toggle disabled on that device -- left no menu
+    // path back to PCM. Downgrade the remembered layer
+    // to PCM and persist it, so display and return layer
+    // agree; reconnecting the DAC does not revive DoP by
+    // itself (the DSD toggle re-enters it), matching the
+    // disconnect policy. A stale or rate-0 ghost
+    // selection is left alone: the start path re-resolves
+    // it by UID, and a device still re-enumerating must
+    // not lose the remembered layer on a transient empty
+    // format query. Main thread only. Returns true when
+    // the selected device is present and DoP-unsupported
+    // (downgrading lastOnLayer if it remembered DoP), so
+    // the launch path can also reconcile a remembered
+    // DoP intent whose lastOnLayer was already PCM.
+    @discardableResult
+    private func reconcileLastOnLayerWithSelectedDevice(
+        source: String) -> Bool {
+        guard selectedOutputID != 0 else { return false }
+        var selected: AudioDeviceInfo? = nil
+        for device in allAudioDevices() {
+            if device.id == selectedOutputID
+                && device.outputChannels > 0
+                && device.sampleRate > 0 {
+                selected = device
+            }
+        }
+        guard let selected = selected else { return false }
+        guard deviceSupportedDSDRates(selected.id).isEmpty
+        else { return false }
+        if lastOnLayer == .dop {
+            lastOnLayer = .pcm
+            UserDefaults.standard.set(
+                Layer.pcm.rawValue, forKey: "lilin.lastOnLayer")
+            lilinLog("reconcile: selected device \(selected.name) (id \(selected.id)) does not support DoP; lastOnLayer dop -> pcm (source=\(source))")
+        }
+        return true
+    }
+
     // Sleep/wake reconcile verdict (stage 3): want is
     // off while suspended, otherwise intent. The actual
     // descent / cold-start machinery is unchanged in
@@ -1476,7 +1548,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         // Launch restore reads intent directly (stage 7
         // legacy cleanup, v0.4.85): the old restoreLayer
-        // staircase ascent (off -> PCM -> pause -> DoP)
+        // transition ascent (off -> PCM -> pause -> DoP)
         // is gone, and intent is built directly from Off.
         // restoreLayer is still written on settled
         // transitions / quit / sleep as a downgrade
@@ -1532,7 +1604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // previously lost these callbacks.
     private func wireEngineCallbacks() {
         // Phase 2 (v0.4.58): the engine's property
-        // listeners and safety timers share the staircase
+        // listeners and safety timers share the transition
         // queue. Set here so a wholesale-replaced engine
         // gets it before its first start, like the
         // callbacks below.
@@ -1546,10 +1618,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 guard let self = self, let wiredEngine = wiredEngine,
                       wiredEngine === self.passthrough else { return }
-                // Mid-staircase notifications (PCM stopped,
+                // Mid-transition notifications (PCM stopped,
                 // DoP not yet started, ...) are dropped: the
                 // snapshot finishTransition applies at
-                // staircase end is newer and complete, and
+                // transition end is newer and complete, and
                 // showing the intermediate state is exactly
                 // the flicker phase 3 removes. The status
                 // line shows the transition meanwhile.
@@ -1592,8 +1664,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Capture a fresh snapshot on the engine queue and apply
     // it on main (v0.4.59), for the delayed refresh after a
     // start (rates settle asynchronously). Queued behind any
-    // staircase, so the capture is settled state; if a
-    // staircase has started by the time it reaches main, it
+    // transition, so the capture is settled state; if a
+    // transition has started by the time it reaches main, it
     // is dropped and finishTransition's snapshot wins.
     // Engine -> main is async only, as everywhere.
     private func refreshEngineSnapshot() {
@@ -1614,8 +1686,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // DoP device disconnected: fall back to PCM. Main thread
-    // only. Mid-staircase this is deferred (finishTransition
-    // replays it once the staircase settles) so the restart
+    // only. Mid-transition this is deferred (finishTransition
+    // replays it once the transition settles) so the restart
     // cannot interleave with the engine queue's sequence --
     // the order the old main-thread listener produced by
     // queueing behind the synchronous transition.
@@ -1670,7 +1742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lastError = nil
         // Keep the engine queue's layer copy in step; this
-        // block is queued ahead of any later staircase.
+        // block is queued ahead of any later transition.
         let settledLayer = layer
         engineQueue.async { [weak self] in
             self?.engineLayer = settledLayer
@@ -1720,6 +1792,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             selectedOutputID = d.id
         } else if let d = devices.first(where: { $0.outputChannels > 0 && !$0.isBlackHole && !$0.isTapAggregate }) {
             selectedOutputID = d.id
+        }
+        // The remembered device may be gone (DAC unplugged
+        // while quit/off) and the selection may have landed
+        // on a DoP-unsupported device: reconcile the return
+        // layer, and a remembered DoP intent with it, to
+        // PCM before building anything (v0.5.1), like the
+        // awake/sleep disconnect policy. Building DoP on
+        // the speakers could only fail deterministically.
+        if reconcileLastOnLayerWithSelectedDevice(
+            source: "launch"), intentLayer == .dop {
+            setIntent(.pcm,
+                      source: "launch selected device does not support DoP")
         }
         if intentLayer != .off && selectedOutputID != 0 && selectedOutputID != defOut {
             // Default was a leftover virtual device; point the OS
@@ -2017,7 +2101,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if transitionWorkInFlight {
-            // A staircase is still settling (e.g. queued
+            // A transition is still settling (e.g. queued
             // from before sleep): wait for it without
             // consuming a readiness poll, as
             // attemptWakeDoPRestore defers its attempt.
@@ -2430,7 +2514,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // it -- and reconciles like an awake disconnect.
     private func attemptWakeDoPRestore() {
         if transitionWorkInFlight {
-            // A staircase is still executing on the engine
+            // A transition is still executing on the engine
             // queue. Deferring by 1 s (still the same single
             // attempt) serializes behind it; the generation
             // check keeps a user takeover / re-sleep during
@@ -2533,7 +2617,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // Reconcile to the target layer as X -> Off -> Y
-    // (stage 4, v0.4.78; formerly the v0.4.29 staircase),
+    // (stage 4, v0.4.78; formerly the v0.4.29 transition),
     // on the engine queue since v0.4.57. The only entry point
     // for Lilin/DoP on/off, launch and quit; nothing else
     // starts or stops the pipeline for layer changes.
@@ -2546,13 +2630,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             completion: (() -> Void)? = nil) {
         if transitionWorkInFlight {
             // The transition lock already rejects user input;
-            // this guards internal callers racing a staircase.
+            // this guards internal callers racing a transition.
             lilinLog("layer: transition to \(target) ignored; transition work already running")
             return
         }
+        lastStartErrorRetryable = true
         transitionGeneration += 1
         // Captured for finishTransition: if a synchronous
-        // sleep/quit descent supersedes this staircase
+        // sleep/quit descent supersedes this transition
         // before its completion runs on main,
         // the generation has moved on and the stale finish
         // must not rewind the settled layer (v0.4.57).
@@ -2588,7 +2673,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     // Synchronous variant for sleep/quit only (main thread):
-    // queue the staircase behind any in-flight one and wait
+    // queue the transition behind any in-flight one and wait
     // for it, so the descent is finished before the system
     // sleeps / the process exits. The engine queue never
     // syncs back to main, so this wait cannot deadlock; the
@@ -2600,7 +2685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                                          descendOnly: Bool = false,
                                          teardownFlavor: TeardownFlavor = .normal) {
         // The generation bump is what makes any earlier
-        // staircase's queued finishTransition a no-op: this
+        // transition's queued finishTransition a no-op: this
         // synchronous path settles the layer, releases the
         // lock and replays a pending DoP fallback itself
         // (in its own finishTransition below), so the stale
@@ -2717,11 +2802,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         allowAscentRetry: Bool = true) {
         // Superseded while queued on main (v0.4.57): a
         // synchronous sleep/quit descent queued behind this
-        // staircase on the engine queue has already settled
+        // transition on the engine queue has already settled
         // the layer, released the lock and replayed any
         // pending DoP fallback. This
         // stale finish must be a complete no-op -- not even
-        // clearing transitionWorkInFlight, which a newer staircase
+        // clearing transitionWorkInFlight, which a newer transition
         // may own by now, nor consuming its pending fallback
         // or running the completion against settled state.
         if generation != transitionGeneration {
@@ -2732,7 +2817,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         applyEngineSnapshot(result.snapshot)
         layer = result.layer
         actualLayer = result.layer
-        if layer != .off { lastOnLayer = layer }
+        if layer != .off {
+            lastOnLayer = layer
+        } else if target == .dop && !lastStartErrorRetryable {
+            // A deterministic DoP failure (no carrier, an
+            // unsupported format) also retires the hidden
+            // DoP return layer (v0.5.1): the next Lilin-on
+            // goes to PCM instead of repeating it.
+            lastOnLayer = .pcm
+        }
         // Intent sync on settled transitions (stage 3),
         // except where intent must survive actual=off:
         // sleep/quit synchronous descents
@@ -2745,6 +2838,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // silently retry it.
         if allowContinuation && !wakeReadinessInProgress {
             let retryWillRun: Bool = allowAscentRetry
+                && lastStartErrorRetryable
                 && layer == .off
                 && target != .off && transitionRetries < 4
             if !retryWillRun {
@@ -2756,15 +2850,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         d.set(lastOnLayer.rawValue, forKey: "lilin.lastOnLayer")
         lilinLog("layer: now \(layer) (target \(target))")
         rebuildMenu()
-        // Retry ascent when the start failed (v0.4.32): right
-        // after wake the USB device is still re-enumerating
-        // and AudioOutputUnitStart blocks then fails
-        // (OSStatus 35 observed). Retry a few times instead
-        // of giving up; a user toggle bumps the generation
-        // and cancels.
+        // Retry ascent when the start failed transiently
+        // (v0.4.32): right after wake the USB device is
+        // still re-enumerating and AudioOutputUnitStart
+        // blocks then fails (OSStatus 35 observed). Retry
+        // a few times instead of giving up; a user toggle
+        // bumps the generation and cancels. Deterministic
+        // failures (v0.5.1: no DoP carrier, an unsupported
+        // DoP format, input == output) are excluded --
+        // repeating them unchanged only held the lock for
+        // four 5 s waits (2026-12-20: DoP return layer on
+        // the speakers).
         if layer == target { transitionRetries = 0 }
+        if layer == .off && target != .off
+            && allowContinuation && allowAscentRetry
+            && !lastStartErrorRetryable {
+            lilinLog("layer: not retrying ascent to \(target); deterministic start failure")
+        }
         let retryScheduled: Bool = allowContinuation
             && allowAscentRetry
+            && lastStartErrorRetryable
             && layer == .off
             && target != .off && transitionRetries < 4
         if retryScheduled {
@@ -2785,8 +2890,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             rebuildMenu()
         }
         completion?()
-        // A DoP disconnect noticed mid-staircase is handled
-        // only now -- after the staircase and after any
+        // A DoP disconnect noticed mid-transition is handled
+        // only now -- after the transition and after any
         // completion that starts the next one.
         if !transitionWorkInFlight,
            let message = pendingDoPFallbackMessage {
@@ -2832,9 +2937,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // Deliberately still on main in phase 2 (v0.4.58), unlike
     // the engine's listeners: the handler is selection/UI
     // state, and it must see own-transition changes while the
-    // staircase is still running so the suppress window /
-    // staircase check can ignore them. On the engine queue
-    // the event would only be delivered after the staircase,
+    // transition is still running so the suppress window /
+    // transition check can ignore them. On the engine queue
+    // the event would only be delivered after the transition,
     // possibly past the suppress window, and Lilin could
     // follow its own parked default (e.g. the speakers after
     // turning off) as if the user had chosen it.
@@ -2866,7 +2971,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if transitionWorkInFlight {
             // Following the default here would restart the
             // pipeline on main, interleaving with the engine
-            // queue's staircase (v0.4.57). The old synchronous
+            // queue's transition (v0.4.57). The old synchronous
             // transition serialized this listener behind it,
             // and the suppress window then ignored it.
             lilinLog("system default output changed during transition; ignoring")
@@ -2905,6 +3010,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         lilinLog("system default output changed outside Lilin: following to \(target.name) (id \(target.id))")
         selectedOutputID = target.id
+        // Following onto a DoP-unsupported device (DAC
+        // unplugged while off/PCM) downgrades the return
+        // layer to PCM (v0.5.1).
+        reconcileLastOnLayerWithSelectedDevice(
+            source: "default output follow")
         lastError = nil
         lastNotice = nil
         if engineSnapshot.running {
@@ -2932,6 +3042,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // is a device-loss policy, not a build-failure chain.
     private func startTapPassthrough() {
         lastStartErrorWas35 = false
+        lastStartErrorRetryable = true
         // The tap needs its own TCC permission, which the system
         // prompts for on first use.
         let devices = allAudioDevices()
@@ -2946,7 +3057,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         guard let output = devices.first(where: { $0.id == selectedOutputID }) else {
-            lastError = "出力デバイスが見つかりません"
+            // Retryable: the device may still be
+            // re-enumerating and reappear.
+            lastError = L("error.outputDeviceNotFound")
             convergeToOffAfterFailedStart()
             rebuildMenu(); return
         }
@@ -2955,8 +3068,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if error.osStatus == 35 {
                 lastStartErrorWas35 = true
             }
+            lastStartErrorRetryable = error.retryable
             lastError = error.message
-            lilinLog("start failed (\(error.message)); settling at off, no fallback chain (stage 7)")
+            lilinLog("start failed (\(error.message)); settling at off, no fallback chain (stage 7), retryable=\(error.retryable)")
             // The failed start's own exit sequence already
             // restored device volume/hog where it had taken
             // them (startTapDoP's stop() paths). Two things
@@ -3182,7 +3296,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // keys change the speaker scalar. Watch it, map the delta
     // to the modulator volume, and keep the speakers muted.
     private func syncVolumeKeyWatcher() {
-        // Mid-staircase dopActive is in flux (unity pin being
+        // Mid-transition dopActive is in flux (unity pin being
         // applied/released); attaching or detaching the
         // watcher against that transient state -- including
         // writing the parked scalar/mute -- would fight the
@@ -3311,7 +3425,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // first, then unmute, so the first audible moment
         // is already at the new level. Only this
         // accepted-delta path unmutes -- own writes,
-        // transition/staircase writes (fail-silent
+        // transition/transition writes (fail-silent
         // zeroing) and large programmatic jumps
         // (parked-scalar re-alignment, v0.4.61) all
         // returned above, so none of them can unmute.
@@ -3348,7 +3462,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // open menu in place. Main thread only, like the
     // volume-key watcher; registration follows the settled
     // snapshot, so it is synced from rebuildMenu /
-    // populateMenu and never attaches mid-staircase, where
+    // populateMenu and never attaches mid-transition, where
     // the fail-silent zero/restore writes would otherwise
     // be shown as if they were the user's level.
     // Detach the volume-display watcher outright
@@ -3496,7 +3610,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         knownMuted: Bool? = nil) {
         let muted = knownMuted ?? currentMuted()
         muteMenuItem?.title =
-            muted ? "ミュートを解除" : "ミュート"
+            muted ? L("menu.unmute") : L("menu.mute")
         if let cell = volumeSliderCell,
            cell.mutedDisplay != muted {
             cell.mutedDisplay = muted
@@ -3504,12 +3618,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if let item = statusLine2Item,
            let base = statusLine2Base {
-            item.title = base + (muted ? " / ミュート中" : "")
+            item.title = base + (muted ? L("menu.mutedSuffix") : "")
         }
     }
 
     private func rebuildMenu() {
-        // UI is main-thread only (v0.4.57): staircase code on
+        // UI is main-thread only (v0.4.57): transition code on
         // the engine queue reaches here through
         // startTapPassthrough/setOutputMode, so hop async.
         if !Thread.isMainThread {
@@ -3556,12 +3670,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let statusLine2: String
         if needsRestart {
             let warn = NSMenuItem(
-                title: "接続に失敗しました。再度開く必要があります",
+                title: L("menu.connectionFailed"),
                 action: nil, keyEquivalent: "")
             warn.isEnabled = false
             menu.addItem(warn)
             let restart = NSMenuItem(
-                title: "アプリを再度開く",
+                title: L("menu.reopenApp"),
                 action: #selector(restartAction), keyEquivalent: "")
             restart.target = self
             restart.isEnabled = !transitionInProgress
@@ -3577,22 +3691,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // the toggles still operable; the single attempt
         // itself shows as 切り替え中 below.
         if wakeReadinessInProgress {
-            statusLine1 = "再接続中"
-            statusLine2 = "デバイスの準備を待っています"
+            statusLine1 = L("menu.reconnecting")
+            statusLine2 = L("menu.waitingForDevice")
         } else if transitionInProgress {
-            statusLine1 = "切り替え中"
+            statusLine1 = L("menu.switching")
             switch transitionTarget {
             case .some(.dop):
-                statusLine2 = "DSD出力（DoP）へ切り替えています"
+                statusLine2 = L("menu.switchingToDoP")
             case .some(.pcm):
-                statusLine2 = "PCM出力へ切り替えています"
+                statusLine2 = L("menu.switchingToPCM")
             case .some(.off):
-                statusLine2 = "停止しています"
+                statusLine2 = L("menu.stopping")
             case .none:
-                statusLine2 = "しばらくお待ちください"
+                statusLine2 = L("menu.pleaseWait")
             }
         } else if let error = lastError {
-            statusLine1 = "エラー"
+            statusLine1 = L("menu.error")
             statusLine2 = error
         } else if engineSnapshot.running,
                   let out = engineSnapshot.outputDevice {
@@ -3602,20 +3716,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // modulator mute); the base without it is kept
             // so external mute changes can update the line
             // in place.
-            let muteText: String = menuMuted ? " / ミュート中" : ""
+            let muteText: String = menuMuted ? L("menu.mutedSuffix") : ""
             if engineSnapshot.dopActive {
                 let carrierKHz = dopCarrierRateHz(forDSDRate: engineSnapshot.dsdRate) / 1000.0
-                statusLine1 = "再生中（DoP） → \(out.name)"
-                statusLine2Base = "DSD\(engineSnapshot.dsdRate) (\(carrierKHz)kHz) / 5次ΔΣ"
+                statusLine1 = String(format: L("menu.playingDoP"), out.name)
+                statusLine2Base = String(
+                    format: L("menu.dopStatusDetail"),
+                    engineSnapshot.dsdRate, "\(carrierKHz)")
             } else {
-                statusLine1 = "再生中 → \(out.name)"
-                statusLine2Base = "@ \(Int(engineSnapshot.pipelineSampleRate))Hz / 5次ΔΣ ×\(oversample)"
+                statusLine1 = String(format: L("menu.playing"), out.name)
+                statusLine2Base = String(
+                    format: L("menu.pcmStatusDetail"),
+                    Int(engineSnapshot.pipelineSampleRate), oversample)
             }
             statusLine2 = (statusLine2Base ?? "") + muteText
         } else {
             let sel = devices.first(where: { $0.id == selectedOutputID })
-            let selText = sel.map { "\($0.name) (\(Int($0.sampleRate))Hz)" } ?? "(なし)"
-            statusLine1 = "停止中 → \(selText)"
+            let selText = sel.map { "\($0.name) (\(Int($0.sampleRate))Hz)" } ?? L("menu.none")
+            statusLine1 = String(format: L("menu.stopped"), selText)
             statusLine2 = "@ \(sel.map { Int($0.sampleRate) } ?? 0)Hz"
         }
         for (index, line) in [statusLine1, statusLine2].enumerated() {
@@ -3694,7 +3812,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 && outputMode == .dop
         }
         dsdRow.view = makeToggleRow(
-            label: "DSD出力（DoP）",
+            label: L("menu.dsdOutput"),
             isOn: dsdDisplayOn,
             isEnabled: !transitionInProgress
                 && (dopSupported || dsdDisplayOn),
@@ -3706,21 +3824,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // Wording: the check is DoP carrier support, so plain
             // 「DSD非対応」 would be inaccurate for a device that
             // does native DSD but not DoP.
-            let note = NSMenuItem(title: "選択中の出力デバイスはDoP非対応です",
+            let note = NSMenuItem(title: L("menu.dopUnsupported"),
                                   action: nil, keyEquivalent: "")
             note.isEnabled = false
             note.indentationLevel = 1
             menu.addItem(note)
         }
         if !engineSnapshot.running {
-            let volHead = NSMenuItem(title: "音量", action: nil, keyEquivalent: "")
+            let volHead = NSMenuItem(title: L("menu.volume"), action: nil, keyEquivalent: "")
             volHead.isEnabled = false
             menu.addItem(volHead)
             let volItem = NSMenuItem()
             volItem.view = makeVolumeView(muted: menuMuted)
             menu.addItem(volItem)
             let muteItem = NSMenuItem(
-                title: menuMuted ? "ミュートを解除" : "ミュート",
+                title: menuMuted ? L("menu.unmute") : L("menu.mute"),
                 action: #selector(muteAction), keyEquivalent: "")
             muteItem.target = self
             muteMenuItem = muteItem
@@ -3740,7 +3858,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Volume slider in every layer (v0.4.43): same place,
         // same look; in DoP it drives the modulator-domain
         // volume, in PCM it drives the selected device volume.
-        let volHead = NSMenuItem(title: "音量", action: nil, keyEquivalent: "")
+        let volHead = NSMenuItem(title: L("menu.volume"), action: nil, keyEquivalent: "")
         volHead.isEnabled = false
         menu.addItem(volHead)
         let volItem = NSMenuItem()
@@ -3751,7 +3869,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // gain ramps the modulator input to true zero (v0.4.6;
         // idle pattern continues, LED stays green, fully
         // silent); in PCM the output unit pauses.
-        let muteItem = NSMenuItem(title: menuMuted ? "ミュートを解除" : "ミュート",
+        let muteItem = NSMenuItem(title: menuMuted ? L("menu.unmute") : L("menu.mute"),
                                   action: #selector(muteAction), keyEquivalent: "")
         muteItem.target = self
         muteMenuItem = muteItem
@@ -3767,16 +3885,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // (v0.4.25) and shown in the status line while running.
         if outputMode != .dop {
             let osIndex = oversampleOptions.firstIndex(of: oversample) ?? 1
-            addSettingSection(to: menu, header: "サンプルレート",
+            addSettingSection(to: menu, header: L("menu.oversampling"),
                               labels: oversampleLabels,
                               selectedIndex: osIndex,
                               action: #selector(selectOversample(_:)))
         }
         let exIndex = exciteOptions.firstIndex(of: excite) ?? 1
-        addSettingSection(to: menu, header: "エキサイター", labels: exciteLabels,
+        addSettingSection(to: menu, header: L("menu.exciter"), labels: exciteLabels,
                           selectedIndex: exIndex,
                           action: #selector(selectExcite(_:)))
-        addSettingSection(to: menu, header: "AGC（オートゲインコントロール）",
+        addSettingSection(to: menu, header: L("menu.agc"),
                           labels: agcLabels, selectedIndex: agcMode,
                           action: #selector(selectAGCMode(_:)))
         }
@@ -3786,14 +3904,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 
         menu.addItem(.separator())
-        let openLog = NSMenuItem(title: "ログを開く (LilinMac.log)", action: #selector(openLogAction), keyEquivalent: "")
+        let openLog = NSMenuItem(title: L("menu.openLog"), action: #selector(openLogAction), keyEquivalent: "")
         openLog.target = self
         menu.addItem(openLog)
-        let restart = NSMenuItem(title: "アプリを再度開く", action: #selector(restartAction), keyEquivalent: "")
+        let restart = NSMenuItem(title: L("menu.reopenApp"), action: #selector(restartAction), keyEquivalent: "")
         restart.target = self
         restart.isEnabled = !transitionInProgress
         menu.addItem(restart)
-        let quit = NSMenuItem(title: "終了", action: #selector(quitAction), keyEquivalent: "q")
+        let quit = NSMenuItem(title: L("menu.quit"), action: #selector(quitAction), keyEquivalent: "q")
         quit.target = self
         menu.addItem(quit)
 
@@ -3812,7 +3930,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // device). In DoP mode only carrier rates are enabled
         // (picking one selects the device and that DSD rate);
         // switch back to PCM to change rates freely.
-        let outHead = NSMenuItem(title: "サウンド出力", action: nil, keyEquivalent: "")
+        let outHead = NSMenuItem(title: L("menu.soundOutput"), action: nil, keyEquivalent: "")
         outHead.isEnabled = false
         menu.addItem(outHead)
         if engineSnapshot.dopActive {
@@ -3886,18 +4004,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let sel = selDevice {
             let depths = deviceOutputBitDepths(sel.id)
             if outputMode == .dop {
-                let title = "量子化ビット（DoP固定）"
+                let title = L("menu.bitDepthDoPFixed")
                 let item = NSMenuItem(title: title, action: nil,
                                       keyEquivalent: "")
                 item.isEnabled = false
                 menu.addItem(item)
             } else if depths.options.isEmpty {
-                let item = NSMenuItem(title: "量子化ビット（取得不可）",
+                let item = NSMenuItem(title: L("menu.bitDepthUnavailable"),
                                       action: nil, keyEquivalent: "")
                 item.isEnabled = false
                 menu.addItem(item)
             } else {
-                let title = "量子化ビット"
+                let title = L("menu.bitDepth")
                 let item = NSMenuItem(title: title, action: nil,
                                       keyEquivalent: "")
                 let submenu = NSMenu()
@@ -3971,6 +4089,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cancelWakeWaitByUser()
             return
         }
+        // Safety net (v0.5.1): never turn on into a hidden
+        // DoP return layer on a DoP-unsupported selection,
+        // however that state was reached.
+        if turnOn {
+            reconcileLastOnLayerWithSelectedDevice(
+                source: "user Lilin toggle on")
+        }
         // Intent sync (stage 3) before cancelling any
         // wake wait: the latest user operation wins.
         setIntent(turnOn ? lastOnLayer : .off,
@@ -4028,7 +4153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func muteAction() {
         // PCM mute stops/starts the output unit; do not let
-        // it interleave with a staircase (v0.4.57).
+        // it interleave with a transition (v0.4.57).
         if transitionInProgress { return }
         if outputMode == .dop && engineSnapshot.running {
             passthrough.setMuted(!engineSnapshot.muted)
@@ -4061,7 +4186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func selectOversample(_ sender: NSMenuItem) {
         // Transition lock (v0.4.57): the oversample restart
-        // must not interleave with a staircase.
+        // must not interleave with a transition.
         if transitionInProgress { return }
         guard let n = sender.representedObject as? NSNumber else { return }
         let idx = n.intValue
@@ -4195,7 +4320,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func pcmVolumeChanged(_ sender: NSSlider) {
         noteVolumeSliderDrag()
-        // Device-volume writes must not fight the staircase's
+        // Device-volume writes must not fight the transition's
         // zero/restore sequence (v0.4.57). The DoP slider
         // below only sets modulator gain and stays live.
         if transitionInProgress { return }
@@ -4270,7 +4395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         UserDefaults.standard.set(dopVolumeDb, forKey: "lilin.dopVolumeDb")
         // Moving the slider while muted unmutes (v0.4.63),
         // like the PCM slider. Not during a transition: the
-        // staircase owns mute state then (mode switches
+        // transition owns mute state then (mode switches
         // clear it), and the settled rebuild shows the
         // result. The snapshot captured here is newer than
         // the one setMuted queues, so that notification is
@@ -4347,6 +4472,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if outputMode == .dop {
             selectedOutputID = deviceID
             persistSelectedDevice()
+            // A DoP-unsupported pick downgrades the return
+            // layer to PCM (v0.5.1), so Lilin-on cannot
+            // strand on a hidden DoP return layer.
+            reconcileLastOnLayerWithSelectedDevice(
+                source: "user output device pick")
             // Keep the OS default in sync with Lilin's selection
             // (v0.4.16), before the hog-mode DoP start.
             _ = setSystemDefaultOutputDevice(deviceID)
@@ -4370,6 +4500,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // keys all point at the device Lilin shows.
             selectedOutputID = deviceID
             persistSelectedDevice()
+            reconcileLastOnLayerWithSelectedDevice(
+                source: "user output device pick")
             _ = setSystemDefaultOutputDevice(deviceID)
             lastError = nil
             // Explicit user rate choice supersedes the
@@ -4421,12 +4553,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             selectedOutputID = deviceID
             persistSelectedDevice()
+            reconcileLastOnLayerWithSelectedDevice(
+                source: "user output device pick")
             _ = setSystemDefaultOutputDevice(deviceID)
             lastError = nil
             lilinLog("output rate set from menu: device \(deviceID) -> \(Int(rate))Hz, selected as output")
             if wasRunning { startTapPassthrough() } else { rebuildMenu() }
         } else {
             lilinLog("WARNING: failed to set device \(deviceID) nominal rate to \(Int(rate))Hz; keeping previous output selection")
+            reconcileLastOnLayerWithSelectedDevice(
+                source: "user output device pick failed")
             if wasRunning { startTapPassthrough() } else { rebuildMenu() }
         }
         scheduleDelayedRebuild()
@@ -4486,7 +4622,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             lilinLog("bit depth set from menu: device \(selectedOutputID) -> \(bits)bit")
         } else {
             lilinLog("WARNING: failed to set device \(selectedOutputID) bit depth to \(bits)bit; keeping previous format")
-            lastNotice = "量子化ビットを\(bits)bitに変更できませんでした（ログ参照）"
+            lastNotice = String(
+                format: L("error.bitDepthChangeFailed"), bits)
         }
         if wasRunning { startTapPassthrough() } else { rebuildMenu() }
         scheduleDelayedRebuild()
@@ -4498,7 +4635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
     @objc private func restartAction() {
         // Menu restart only: ignored while a transition holds
-        // the lock (v0.4.57) -- relaunching mid-staircase
+        // the lock (v0.4.57) -- relaunching mid-transition
         // would race the engine queue's fail-silent sequence
         // against the quit descent.
         if transitionInProgress {
@@ -4539,7 +4676,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // the menu (or quit manually).
             lilinLog("restart: FAILED to launch relaunch helper for \(bundlePath): \(error)")
             needsRestart = true
-            lastError = "アプリの再起動に失敗しました（ログ参照）"
+            lastError = L("error.reopenFailed")
             rebuildMenu()
             return
         }
@@ -4548,7 +4685,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func quitAction() {
         // Do not stop here (v0.4.29): applicationWillTerminate
-        // descends the layer staircase. Stopping directly left
+        // descends the layer transition. Stopping directly left
         // the default parked on the speakers with volume
         // restored.
         NSApp.terminate(nil)

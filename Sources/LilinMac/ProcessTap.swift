@@ -35,7 +35,8 @@ final class TapSession {
                                             UInt32(MemoryLayout<pid_t>.size), &pid, &sz, &procObj)
         lilinLog("tap: translate own PID \(pid) -> process object \(procObj): OSStatus \(st)")
         if st != noErr || procObj == 0 {
-            return (nil, StartError("自プロセスの特定に失敗しました [OSStatus \(st)]", osStatus: st))
+            return (nil, StartError(String(
+                format: L("error.selfProcess"), st), osStatus: st))
         }
 
         let desc = CATapDescription(stereoGlobalTapButExcludeProcesses: [procObj])
@@ -48,7 +49,8 @@ final class TapSession {
         st = AudioHardwareCreateProcessTap(desc, &tapID)
         lilinLog("tap: AudioHardwareCreateProcessTap -> tap \(tapID): OSStatus \(st)")
         if st != noErr || tapID == 0 {
-            return (nil, StartError("Process Tapの作成に失敗しました [OSStatus \(st)]（許可ダイアログやシステム設定を確認してください）", osStatus: st))
+            return (nil, StartError(String(
+                format: L("error.processTapFailedPermission"), st), osStatus: st))
         }
 
         // Tap UID + format
@@ -62,7 +64,8 @@ final class TapSession {
         lilinLog("tap: UID query: OSStatus \(st) uid=\(tapUID as String)")
         if st != noErr {
             AudioHardwareDestroyProcessTap(tapID)
-            return (nil, StartError("Tap UIDの取得に失敗しました [OSStatus \(st)]", osStatus: st))
+            return (nil, StartError(String(
+                format: L("error.tapUID"), st), osStatus: st))
         }
 
         var fmtAddr = AudioObjectPropertyAddress(mSelector: kAudioTapPropertyFormat,
@@ -73,7 +76,8 @@ final class TapSession {
         lilinLog("tap: format rate=\(asbd.mSampleRate) ch=\(asbd.mChannelsPerFrame) flags=\(asbd.mFormatFlags) bits=\(asbd.mBitsPerChannel): OSStatus \(st)")
         if st != noErr || asbd.mSampleRate <= 0 {
             AudioHardwareDestroyProcessTap(tapID)
-            return (nil, StartError("Tapフォーマットの取得に失敗しました [OSStatus \(st)]", osStatus: st))
+            return (nil, StartError(String(
+                format: L("error.tapFormat"), st), osStatus: st))
         }
 
         // Private aggregate device wrapping the tap. The UID is
@@ -98,7 +102,8 @@ final class TapSession {
         lilinLog("tap: AudioHardwareCreateAggregateDevice -> \(aggID): OSStatus \(st)")
         if st != noErr || aggID == 0 {
             AudioHardwareDestroyProcessTap(tapID)
-            return (nil, StartError("集約デバイスの作成に失敗しました [OSStatus \(st)]", osStatus: st))
+            return (nil, StartError(String(
+                format: L("error.aggregateCreate"), st), osStatus: st))
         }
 
         // The tap's declared format rate is not reliable: it commonly

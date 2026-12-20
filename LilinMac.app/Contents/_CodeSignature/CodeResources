@@ -8,6 +8,42 @@
 		<data>
 		EhNQagmpn+YizXnmk6YOf2frQso=
 		</data>
+		<key>Resources/en.lproj/InfoPlist.strings</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			21jf40ht290VGtxnu4t+7+grt8U=
+			</data>
+			<key>optional</key>
+			<true/>
+		</dict>
+		<key>Resources/en.lproj/Localizable.strings</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			k5tOGxWVLplIQM+M0v/krQn2fww=
+			</data>
+			<key>optional</key>
+			<true/>
+		</dict>
+		<key>Resources/ja.lproj/InfoPlist.strings</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			MSmVNI4nwiQqhLZTig9WdK86L6k=
+			</data>
+			<key>optional</key>
+			<true/>
+		</dict>
+		<key>Resources/ja.lproj/Localizable.strings</key>
+		<dict>
+			<key>hash</key>
+			<data>
+			whZrmkpZl9xiPCDCrQt2k307mrE=
+			</data>
+			<key>optional</key>
+			<true/>
+		</dict>
 	</dict>
 	<key>files2</key>
 	<dict>
@@ -17,6 +53,42 @@
 			<data>
 			Muohp2hF/YVWgY+MoXLcGUbcFyE4en8VY04tgZSLbVs=
 			</data>
+		</dict>
+		<key>Resources/en.lproj/InfoPlist.strings</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			2JGQQsrLh6/vmRBTDVk7NLGBTNVZc2K1uUTZ5KyMYJw=
+			</data>
+			<key>optional</key>
+			<true/>
+		</dict>
+		<key>Resources/en.lproj/Localizable.strings</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			Ve0+d32bFFeD6WgZqGc7hESiSe2B9jqiPE0ZJ65WX7s=
+			</data>
+			<key>optional</key>
+			<true/>
+		</dict>
+		<key>Resources/ja.lproj/InfoPlist.strings</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			X6LAJr5s61k1IDF3w/ovbyuA5it1fc7bkxAkITjI4ds=
+			</data>
+			<key>optional</key>
+			<true/>
+		</dict>
+		<key>Resources/ja.lproj/Localizable.strings</key>
+		<dict>
+			<key>hash2</key>
+			<data>
+			Chn39+x93A9oUkhSy1KUILrNozMIpMc69nJir4kIuDE=
+			</data>
+			<key>optional</key>
+			<true/>
 		</dict>
 	</dict>
 	<key>rules</key>

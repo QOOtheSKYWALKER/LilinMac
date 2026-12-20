@@ -35,6 +35,15 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp LilinMac.bin "$APP/Contents/MacOS/LilinMac"
 rm -f LilinMac.bin
 cp Info.plist "$APP/Contents/Info.plist"
+# Localization (v0.5.0): copy every <lang>.lproj in Resources/
+# into the bundle, before codesign. The languages must also be
+# declared in Info.plist CFBundleLocalizations, or System
+# Settings does not offer them as a per-app language choice
+# (tools/check_localization.py verifies the two match).
+for lproj in Resources/*.lproj; do
+    [ -d "$lproj" ] || continue
+    cp -R "$lproj" "$APP/Contents/Resources/"
+done
 # App icon (v0.4.9): build AppIcon.icns from the shipped iconset
 # PNGs with iconutil (part of CLT; no Xcode/actool needed). If
 # iconutil is unavailable the app still builds, just without the

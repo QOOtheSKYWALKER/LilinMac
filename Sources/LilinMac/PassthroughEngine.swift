@@ -33,12 +33,22 @@ enum TeardownFlavor {
 // propagated as a number end to end instead of being recovered
 // by searching the message text (a device name or another status
 // containing "35" must not trigger the relaunch path).
+// retryable (v0.5.1) separates transient start failures (USB
+// re-enumeration, OSStatus 35, a device still settling), which
+// the ascent retry in finishTransition may repeat, from
+// deterministic ones (no DoP carrier, an unsupported DoP
+// format, input == output), which repeating unchanged cannot
+// fix and which therefore settle at Off immediately instead
+// of holding the transition lock through four 5 s retries.
 struct StartError {
     let message: String
     let osStatus: OSStatus?
-    init(_ message: String, osStatus: OSStatus? = nil) {
+    let retryable: Bool
+    init(_ message: String, osStatus: OSStatus? = nil,
+         retryable: Bool = true) {
         self.message = message
         self.osStatus = osStatus
+        self.retryable = retryable
     }
 }
 
@@ -62,12 +72,12 @@ func isDoPCarrierRate(_ rate: Double) -> Bool {
 // Settled engine state for the menu (v0.4.59, multithreading
 // phase 3). Menu construction on the main thread used to read
 // running / dopActive / dsdRate / safetyNotice etc. directly
-// while the engine queue could be mid-staircase, so a rebuild
+// while the engine queue could be mid-transition, so a rebuild
 // could catch a half-finished transition (running=false
 // between the PCM stop and the DoP start, and so on) and the
 // display flickered. The menu now reads only this snapshot,
 // captured as one value when state settles -- at the end of a
-// staircase, on a state-change notification, or after a
+// transition, on a state-change notification, or after a
 // main-thread restart -- and handed to main asynchronously.
 // sequence increases with every capture (across engine
 // instances, so a snapshot queued by a replaced engine cannot
@@ -86,19 +96,18 @@ struct EngineStateSnapshot {
 
 final class PassthroughEngine {
     private(set) var running = false
-    private(set) var inputDevice: AudioDeviceInfo?
     private(set) var outputDevice: AudioDeviceInfo?
     var onStateChange: ((EngineStateSnapshot) -> Void)?
     // Set by AppDelegate (v0.4.58, multithreading phase 2):
-    // the same serial queue that runs the layer staircase.
+    // the same serial queue that runs the layer transition.
     // The PCM property listeners, the DoP device-alive
     // listener and the safety timers (delayed volume
     // restore, PCM safety monitor, transition-guard end)
     // now run on it instead of main, so their repair work
     // (zeroing, write-back, read-back, sleeps) no longer
     // stops the UI, and they are serialized with the
-    // staircase by queue order -- an event that lands
-    // mid-staircase is handled after it settles, exactly
+    // transition by queue order -- an event that lands
+    // mid-transition is handled after it settles, exactly
     // as when everything ran on main. The volume-key
     // watcher stays on main (UI-adjacent; AppDelegate).
     // Defaults to main only so an unwired engine behaves
@@ -106,11 +115,11 @@ final class PassthroughEngine {
     // any start, including after wholesale replacement.
     var engineQueue: DispatchQueue = DispatchQueue.main
     // Set by AppDelegate (v0.4.57, multithreading phase 1):
-    // true while a layer staircase executes on the engine
+    // true while a layer transition executes on the engine
     // queue. Safety work now shares that queue, so it
-    // cannot fire into the middle of a staircase; the
+    // cannot fire into the middle of a transition; the
     // defer checks below remain as a guard for work that
-    // was queued just before a staircase was dispatched
+    // was queued just before a transition was dispatched
     // (restoring bystander volumes early, or zeroing the
     // DoP unity pin, would break the fail-silent order).
     var isTransitionWorkRunning: (() -> Bool)?
@@ -124,7 +133,7 @@ final class PassthroughEngine {
     private static var snapshotSequence = 0
 
     // Capture the menu-facing state as one value. Callers
-    // capture at settled points (staircase end, state-change
+    // capture at settled points (transition end, state-change
     // notification, after a synchronous main-thread restart);
     // the fields themselves are read without a lock, as
     // before -- the point is that the menu shows one
@@ -405,31 +414,6 @@ final class PassthroughEngine {
             }
         }
         return nil
-    }
-
-    private func savePersistedVolumeForDevice(
-        _ uid: String, pending: Bool, _ volume: Float32) {
-        // An immediate (safety-path) save supersedes any
-        // coalesced drag save still waiting for this device,
-        // so the older drag value cannot land afterwards.
-        if !pending {
-            pendingPCMVolumeSaveLock.lock()
-            if let waiting = pendingPCMVolumeSave,
-               waiting.uid == uid {
-                pendingPCMVolumeSave = nil
-                pendingPCMVolumeSaveGeneration += 1
-            }
-            pendingPCMVolumeSaveLock.unlock()
-        }
-        UserDefaults.standard.set(
-            Double(volume), forKey: volumeKey(uid, pending: pending))
-        // A representative-only save supersedes any older
-        // per-element record: keeping it would resurrect a
-        // stale balance on the next repair (v0.4.82).
-        // Callers that know the channel state save it with
-        // savePersistedVolumeStateForDevice instead.
-        UserDefaults.standard.removeObject(
-            forKey: volumeStateKey(uid, pending: pending))
     }
 
     // Per-element volume state (v0.4.82). The scalar records
@@ -1069,14 +1053,6 @@ final class PassthroughEngine {
     private var pendingRestoreMute: Bool?
     private var pendingRestoreMuteDeviceID: AudioDeviceID = 0
 
-    private func currentRepresentativeVolume(
-        _ device: AudioDeviceID) -> Float32? {
-        let volumes: [(element: UInt32, volume: Float32)] =
-            deviceOutputVolumes(device)
-        let virtualMain: Float32? = deviceVirtualMainVolume(device)
-        return representativeVolume(volumes, virtualMain)
-    }
-
     // Drive the device volume to true zero (vmvc + every element)
     // and mute the device, then verify by read-back. Returns true
     // only when the read-back confirms zero. A device with no
@@ -1121,7 +1097,7 @@ final class PassthroughEngine {
         safetyHoldDeviceID = device
         safetyHoldDeviceUID = uid
         safetyNotice =
-            "音量を確認できないため無音で保持しています（システム音量を設定するかミュートを解除すると再開します）"
+            L("notice.safetyHold")
         lilinLog("safety guard: HOLD silent on device \(device): \(reason)")
         onStateChange?(makeStateSnapshot())
     }
@@ -1217,7 +1193,7 @@ final class PassthroughEngine {
         if generation != volumeRestoreGeneration { return }
         if isTransitionWorkRunning?() == true {
             // Defer, not drop (v0.4.57): the restore
-            // must land after the staircase settles;
+            // must land after the transition settles;
             // the guard holds silence meanwhile.
             engineQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
                 guard let self = self else { return }
@@ -1359,7 +1335,7 @@ final class PassthroughEngine {
     private var pcmPropertyListenerDeviceID: AudioDeviceID = 0
     // One deferred pcmPropertyChanged re-check at a time
     // (v0.4.57); it re-reads fresh state, so coalescing
-    // events that arrive during a staircase loses nothing.
+    // events that arrive during a transition loses nothing.
     private var pcmPropertyRecheckPending: Bool = false
 
     // Observe the PCM volume at PCM start (v0.4.7/v0.4.8, fail-safe
@@ -1687,7 +1663,7 @@ final class PassthroughEngine {
     private func pcmSafetyMonitorTick(generation: Int) {
         if generation != pcmSafetyGeneration { return }
         if isTransitionWorkRunning?() == true {
-            // Defer (v0.4.57): releasing the hold mid-staircase
+            // Defer (v0.4.57): releasing the hold mid-transition
             // could unmute into an unsettled route; staying
             // silent until it settles is the safe direction.
             schedulePCMSafetyMonitor(generation: generation)
@@ -1793,7 +1769,7 @@ final class PassthroughEngine {
     private func pcmPropertyChanged(deviceID: AudioDeviceID,
                                     uid: String,
                                     deferred: Bool = false) {
-        // Defer while a staircase runs (v0.4.57), like the
+        // Defer while a transition runs (v0.4.57), like the
         // other safety timers: the volume/rate writes it
         // makes (zeroing, the DoP unity pin, restores) are
         // its own, and reacting to them here -- e.g. zeroing
@@ -1801,7 +1777,7 @@ final class PassthroughEngine {
         // fail-silent sequence. But dropping the event
         // entirely would also drop an external rate change
         // (with its volume-to-maximum reset) that landed
-        // mid-staircase, so re-check 0.5 s later against
+        // mid-transition, so re-check 0.5 s later against
         // fresh state; the dopActive/running checks below
         // then decide, as they did when this listener queued
         // behind the old synchronous transition. Coalesced:
@@ -2639,7 +2615,7 @@ final class PassthroughEngine {
         if generation != guardGeneration { return }
         if isTransitionWorkRunning?() == true {
             // Defer (v0.4.57): bystanders stay silent until
-            // the staircase settles and the OS default has
+            // the transition settles and the OS default has
             // migrated, as when this timer was serialized
             // behind the synchronous transition on main.
             engineQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
@@ -2738,8 +2714,8 @@ final class PassthroughEngine {
                                           sampleRate: selectedRate)
         let (session, error) = TapSession.create(targetRate: selectedRate)
         if let error = error { lilinLog("startTap failed: \(error.message)"); return error }
-        guard let session = session else { return StartError("Process Tapの作成に失敗しました") }
-        let synth = AudioDeviceInfo(id: session.aggregateID, name: "Process Tap（システム全体）",
+        guard let session = session else { return StartError(L("error.processTapFailed")) }
+        let synth = AudioDeviceInfo(id: session.aggregateID, name: L("device.processTapName"),
                                     uid: "tap-aggregate", inputChannels: 2, outputChannels: 0,
                                     sampleRate: session.format.mSampleRate)
         if let err = startPipeline(input: synth, output: freshOutput) {
@@ -2812,7 +2788,11 @@ final class PassthroughEngine {
             }
         }
         guard bestRate != 0 else {
-            return StartError("選択デバイスはDoPキャリア（176.4/352.8/705.6kHz）に対応していません")
+            // Deterministic (v0.5.1): this device offers no
+            // carrier rate, so an unchanged retry cannot
+            // succeed.
+            return StartError(L("error.dopCarrierUnsupported"),
+                              retryable: false)
         }
         let requestedCarrier = dopCarrierRateHz(forDSDRate: dsdRate)
         let chosenRate: Int
@@ -3084,11 +3064,12 @@ final class PassthroughEngine {
         // while we change the rate.
         let owner = deviceHogOwner(output.id)
         if owner != -1 && owner != getpid() {
-            return StartError("出力デバイスは他のアプリが排他使用中です (pid \(owner))")
+            return StartError(String(
+                format: L("error.deviceExclusiveUse"), owner))
         }
         let hogResult = setDeviceHogMode(output.id, owner: getpid())
         guard hogResult.ok else {
-            return StartError("出力デバイスの排他取得（hog mode）に失敗しました（ログ参照）",
+            return StartError(L("error.hogModeFailed"),
                               osStatus: hogResult.osStatus == noErr ? nil : hogResult.osStatus)
         }
         dopDeviceID = output.id
@@ -3117,7 +3098,9 @@ final class PassthroughEngine {
             let rateResult = setDeviceNominalSampleRate(output.id, carrierRate)
             guard rateResult.ok else {
                 stop(fromTransition: true)
-                return StartError("デバイスを\(Int(carrierRate / 1000))kHzに設定できませんでした（ログ参照）",
+                return StartError(String(
+                format: L("error.carrierRateFailed"),
+                Int(carrierRate / 1000)),
                                   osStatus: rateResult.osStatus == noErr ? nil : rateResult.osStatus)
             }
         }
@@ -3154,7 +3137,9 @@ final class PassthroughEngine {
                 let rateResult = setDeviceNominalSampleRate(output.id, carrierRate)
                 guard rateResult.ok else {
                     stop(fromTransition: true)
-                    return StartError("デバイスを\(Int(carrierRate / 1000))kHzに設定できませんでした（ログ参照）",
+                    return StartError(String(
+                format: L("error.carrierRateFailed"),
+                Int(carrierRate / 1000)),
                                       osStatus: rateResult.osStatus == noErr ? nil : rateResult.osStatus)
                 }
             }
@@ -3169,15 +3154,15 @@ final class PassthroughEngine {
         }
         guard let session = session else {
             stop(fromTransition: true)
-            return StartError("Process Tapの作成に失敗しました")
+            return StartError(L("error.processTapFailed"))
         }
         guard abs(session.format.mSampleRate - 88200) < 1.0 else {
             lilinLog("DoP: aggregate rate \(session.format.mSampleRate)Hz != 88200Hz; aborting DoP")
             session.destroy()
             stop(fromTransition: true)
-            return StartError("入力集約デバイスが88.2kHzになりませんでした（ログ参照）")
+            return StartError(L("error.aggregateRate"))
         }
-        let synth = AudioDeviceInfo(id: session.aggregateID, name: "Process Tap（システム全体）",
+        let synth = AudioDeviceInfo(id: session.aggregateID, name: L("device.processTapName"),
                                     uid: "tap-aggregate", inputChannels: 2, outputChannels: 0,
                                     sampleRate: session.format.mSampleRate)
         // Unity gain, pinned only now (v0.4.12): hog held, carrier
@@ -3259,7 +3244,7 @@ final class PassthroughEngine {
             _ = getDeviceProperty(deviceID, kAudioDevicePropertyDeviceIsAlive, &alive)
             lilinLog("DoP: device \(deviceID) alive=\(alive)")
             if alive == 0 {
-                self.onDoPFallback?("DoPデバイスが切断されたためPCMに戻しました")
+                self.onDoPFallback?(L("notice.dopDisconnected"))
             }
         }
         deviceAliveListener = block
@@ -3287,9 +3272,11 @@ final class PassthroughEngine {
         // must not be torn down here.
         lilinLog("start(raw AU): input=\(input.name) id=\(input.id) rate=\(input.sampleRate) / output=\(output.name) id=\(output.id) rate=\(output.sampleRate)")
         if input.id == output.id {
-            return StartError("入力と出力に同じデバイスは選べません（フィードバックになります）")
+            // Deterministic (v0.5.1): only a different
+            // selection can change this.
+            return StartError(L("error.sameDevice"),
+                              retryable: false)
         }
-        inputDevice = input
         outputDevice = output
         sampleRate = input.sampleRate
         logSystemDefaultOutput()
@@ -3320,7 +3307,7 @@ final class PassthroughEngine {
         // ---- input unit (AUHAL) ----
         let (inUnit, inUnitStatus) = makeUnit(subType: kAudioUnitSubType_HALOutput)
         guard let inU = inUnit else {
-            return StartError("入力ユニットを作成できませんでした", osStatus: inUnitStatus)
+            return StartError(L("error.inputUnitCreate"), osStatus: inUnitStatus)
         }
         inputUnit = inU
         var enable: UInt32 = 1
@@ -3336,7 +3323,7 @@ final class PassthroughEngine {
         let inputDeviceStatus = setCurrentDevice(inU, input.id, label: "input")
         if inputDeviceStatus != noErr {
             cleanup()
-            return StartError("入力デバイスを設定できませんでした（ログ参照）", osStatus: inputDeviceStatus)
+            return StartError(L("error.inputDeviceSet"), osStatus: inputDeviceStatus)
         }
         // Pin the input bus format to the device's nominal rate/format.
         // (Reading it back without setting it returned a stale 44100 default,
@@ -3361,13 +3348,15 @@ final class PassthroughEngine {
               asbd.mFormatID == kAudioFormatLinearPCM,
               (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0, asbd.mBitsPerChannel == 32 else {
             cleanup()
-            return StartError("入力フォーマットが想定外です（ログ参照）", osStatus: st == noErr ? nil : st)
+            return StartError(L("error.inputFormatUnexpected"), osStatus: st == noErr ? nil : st)
         }
         inputNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
         if asbd.mSampleRate != sampleRate { sampleRate = asbd.mSampleRate }
         if dop && abs(asbd.mSampleRate - 88200) > 1.0 {
             cleanup()
-            return StartError("DoP入力が88.2kHzではありません (\(Int(asbd.mSampleRate))Hz)")
+            return StartError(String(
+                format: L("error.dopInputRate"),
+                Int(asbd.mSampleRate)))
         }
 
         // passUnretained (not retained): the engine
@@ -3392,7 +3381,7 @@ final class PassthroughEngine {
                          : kAudioUnitSubType_DefaultOutput)
         guard let outU = outUnit else {
             cleanup()
-            return StartError("出力ユニットを作成できませんでした", osStatus: outUnitStatus)
+            return StartError(L("error.outputUnitCreate"), osStatus: outUnitStatus)
         }
         outputUnit = outU
         if dop {
@@ -3410,11 +3399,11 @@ final class PassthroughEngine {
         let outputDeviceStatus = setCurrentDevice(outU, output.id, label: "output")
         if outputDeviceStatus != noErr {
             cleanup()
-            return StartError("出力デバイスを設定できませんでした（ログ参照）", osStatus: outputDeviceStatus)
+            return StartError(L("error.outputDeviceSet"), osStatus: outputDeviceStatus)
         }
         if dop {
             guard let devFmt = deviceOutputStreamFormat(output.id) else {
-                cleanup(); return StartError("デバイスの出力フォーマットを取得できませんでした（ログ参照）")
+                cleanup(); return StartError(L("error.outputFormatGet"))
             }
             let isFloat: Bool = (devFmt.mFormatFlags & kAudioFormatFlagIsFloat) != 0
             let isInt: Bool = (devFmt.mFormatFlags & kAudioFormatFlagIsSignedInteger) != 0
@@ -3423,7 +3412,12 @@ final class PassthroughEngine {
             guard devFmt.mFormatID == kAudioFormatLinearPCM,
                   bitsOK, isFloat != isInt else {
                 cleanup()
-                return StartError("DoP非対応のデバイスフォーマットです (bits=\(devFmt.mBitsPerChannel) flags=\(devFmt.mFormatFlags))")
+                // Deterministic (v0.5.1): the device format
+                // itself cannot carry DoP.
+                return StartError(String(
+                format: L("error.dopFormatUnsupported"),
+                devFmt.mBitsPerChannel, devFmt.mFormatFlags),
+                                  retryable: false)
             }
             // Integer virtual format (the normal case after the
             // physical format was set integer in startTapDoP): the
@@ -3452,7 +3446,8 @@ final class PassthroughEngine {
                                       kAudioUnitScope_Input, 0, &outFmt,
                                       UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
             lilinLog("DoP AUHAL set client format (\(Int(output.sampleRate))Hz \(isFloat ? "f32" : "s32") \(dopNonInterleaved ? "non-interleaved" : "interleaved")): OSStatus \(st)")
-            if st != noErr { cleanup(); return StartError("DoP出力フォーマットを設定できませんでした [OSStatus \(st)]", osStatus: st) }
+            if st != noErr { cleanup(); return StartError(String(
+                format: L("error.dopFormatSet"), st), osStatus: st) }
             var readFmt = AudioStreamBasicDescription()
             var readSz = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
             st = AudioUnitGetProperty(outU, kAudioUnitProperty_StreamFormat,
@@ -3461,7 +3456,7 @@ final class PassthroughEngine {
             guard st == noErr, abs(readFmt.mSampleRate - output.sampleRate) < 1.0,
                   readFmt.mChannelsPerFrame == 2 else {
                 cleanup()
-                return StartError("DoP出力フォーマットがキャリアレートになりませんでした（ログ参照）", osStatus: st == noErr ? nil : st)
+                return StartError(L("error.dopCarrierNotReached"), osStatus: st == noErr ? nil : st)
             }
             // Bound the render callback slice to our scratch size.
             var maxFrames: UInt32 = 4096
@@ -3479,7 +3474,8 @@ final class PassthroughEngine {
                                       kAudioUnitScope_Input, 0, &outFmt,
                                       UInt32(MemoryLayout<AudioStreamBasicDescription>.size))
             lilinLog("DefaultOutput set stream format (\(sampleRate)Hz f32 non-interleaved): OSStatus \(st)")
-            if st != noErr { cleanup(); return StartError("出力フォーマットを設定できませんでした [OSStatus \(st)]", osStatus: st) }
+            if st != noErr { cleanup(); return StartError(String(
+                format: L("error.outputFormatSet"), st), osStatus: st) }
         }
 
         // passUnretained: same lifetime argument as the
@@ -3528,13 +3524,17 @@ final class PassthroughEngine {
         }
 
         st = AudioUnitInitialize(inU); lilinLog("AudioUnitInitialize(input): OSStatus \(st)")
-        if st != noErr { cleanup(); return StartError("入力ユニットの初期化に失敗 [OSStatus \(st)]", osStatus: st) }
+        if st != noErr { cleanup(); return StartError(String(
+                format: L("error.inputUnitInit"), st), osStatus: st) }
         st = AudioUnitInitialize(outU); lilinLog("AudioUnitInitialize(output): OSStatus \(st)")
-        if st != noErr { cleanup(); return StartError("出力ユニットの初期化に失敗 [OSStatus \(st)]", osStatus: st) }
+        if st != noErr { cleanup(); return StartError(String(
+                format: L("error.outputUnitInit"), st), osStatus: st) }
         st = AudioOutputUnitStart(outU); lilinLog("AudioOutputUnitStart(output): OSStatus \(st)")
-        if st != noErr { cleanup(); return StartError("出力の開始に失敗 [OSStatus \(st)]", osStatus: st) }
+        if st != noErr { cleanup(); return StartError(String(
+                format: L("error.outputStart"), st), osStatus: st) }
         st = AudioOutputUnitStart(inU); lilinLog("AudioOutputUnitStart(input): OSStatus \(st)")
-        if st != noErr { cleanup(); return StartError("入力の開始に失敗 [OSStatus \(st)]", osStatus: st) }
+        if st != noErr { cleanup(); return StartError(String(
+                format: L("error.inputStart"), st), osStatus: st) }
 
         running = true
         lilinLog("passthrough running (raw AU)")
@@ -3952,7 +3952,7 @@ final class PassthroughEngine {
         // bystanders' volume (v0.4.79). During DoP the
         // default is parked on the built-in speakers
         // (hog mode) and the guard holds them at volume
-        // zero; the old staircase restored the default
+        // zero; the old descent restored the default
         // implicitly, because the PCM leg on the way
         // down re-synced it to the selected device
         // (startTapPCM). Stage 4's direct DoP -> Off

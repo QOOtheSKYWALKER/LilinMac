@@ -1,0 +1,4 @@
+/* Permission-dialog usage descriptions (v0.5.0). */
+
+"NSAudioCaptureUsageDescription" = "LilinMac uses Process Tap audio capture to apply audio processing to system audio and play it back. Audio is never recorded or saved.";
+"NSMicrophoneUsageDescription" = "LilinMac uses audio input to capture system audio for processing and playback. Microphone audio is never recorded.";
