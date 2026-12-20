@@ -23,7 +23,8 @@ swiftc -O -sdk "$SDK" -target "$ARCH-apple-macosx14.2" \
     -framework CoreAudio -framework AudioToolbox \
     -import-objc-header Sources/LilinDSP/lilin_dsp.h \
     -o LilinMac.bin \
-    Sources/LilinMac/main.swift Sources/LilinMac/RingBuffer.swift \
+    Sources/LilinMac/main.swift Sources/LilinMac/StateMachine.swift \
+    Sources/LilinMac/RingBuffer.swift \
     Sources/LilinMac/PassthroughEngine.swift Sources/LilinMac/LilinDSP.swift \
     Sources/LilinMac/ProcessTap.swift \
     lilin_dsp.o lilin_glue_mac.o

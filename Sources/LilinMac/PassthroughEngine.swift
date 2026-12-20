@@ -15,6 +15,18 @@ enum OutputMode: Int {
     case dop = 1
 }
 
+// Teardown flavor (state-design stage 1, v0.4.77):
+// .normal restores rate/format as before; .sleep is the
+// pre-sleep descent -- IO stop, tap destroy,
+// verified volume restore and hog release only, with no
+// PCM start and no nominal-rate / physical-format write
+// during the IOKit sleep hold. Naming the two flavors
+// does not change either sequence in this stage.
+enum TeardownFlavor {
+    case normal
+    case sleep
+}
+
 // A pipeline-start failure: the user-facing message plus the
 // OSStatus that caused it, when there is one. The wake-reconnect
 // sequence keys on OSStatus 35 specifically, so the status is
@@ -101,7 +113,7 @@ final class PassthroughEngine {
     // was queued just before a staircase was dispatched
     // (restoring bystander volumes early, or zeroing the
     // DoP unity pin, would break the fail-silent order).
-    var isStaircaseRunning: (() -> Bool)?
+    var isTransitionWorkRunning: (() -> Bool)?
 
     // Snapshot sequence (v0.4.59): static so it keeps
     // increasing when the engine is replaced wholesale after
@@ -411,6 +423,110 @@ final class PassthroughEngine {
         }
         UserDefaults.standard.set(
             Double(volume), forKey: volumeKey(uid, pending: pending))
+        // A representative-only save supersedes any older
+        // per-element record: keeping it would resurrect a
+        // stale balance on the next repair (v0.4.82).
+        // Callers that know the channel state save it with
+        // savePersistedVolumeStateForDevice instead.
+        UserDefaults.standard.removeObject(
+            forKey: volumeStateKey(uid, pending: pending))
+    }
+
+    // Per-element volume state (v0.4.82). The scalar records
+    // above remember only the representative level; a user
+    // with a non-centred balance (or a multichannel setup)
+    // lost it whenever a repair flattened every channel to
+    // that scalar, and a dropped per-channel restore write
+    // (KA11 element 2 staying 0 after a rate change) was
+    // invisible to representative-only verification. The
+    // full state -- every exposed element scalar plus the
+    // virtual main volume -- is therefore persisted
+    // alongside the scalar, under its own key prefix so
+    // the scalar prefix scans above never see it.
+    private func volumeStateKey(
+        _ uid: String, pending: Bool) -> String {
+        let prefix: String = pending
+            ? "lilin.pendingVolumeRestoreState."
+            : "lilin.pcmVolumeState."
+        return prefix + stableVolumeIdentity(uid)
+    }
+
+    private func persistedVolumeStateForDevice(
+        _ uid: String, pending: Bool)
+        -> (volumes: [(element: UInt32, volume: Float32)],
+            virtualMain: Float32?)? {
+        let defaults: UserDefaults = UserDefaults.standard
+        var stored: [String: Any]? =
+            defaults.dictionary(
+                forKey: volumeStateKey(uid, pending: pending))
+        if stored == nil {
+            // Legacy records were keyed by the full UID,
+            // like the scalar ones.
+            let prefix: String = pending
+                ? "lilin.pendingVolumeRestoreState."
+                : "lilin.pcmVolumeState."
+            let identity: String = stableVolumeIdentity(uid)
+            for (storedKey, storedValue) in
+                defaults.dictionaryRepresentation() {
+                if !storedKey.hasPrefix(prefix) { continue }
+                let storedUID: String =
+                    String(storedKey.dropFirst(prefix.count))
+                if stableVolumeIdentity(storedUID) != identity {
+                    continue
+                }
+                stored = storedValue as? [String: Any]
+                if stored != nil { break }
+            }
+        }
+        guard let record = stored else { return nil }
+        var volumes: [(element: UInt32, volume: Float32)] = []
+        var virtualMain: Float32? = nil
+        for (field, raw) in record {
+            guard let number = raw as? NSNumber else { continue }
+            let value: Double = number.doubleValue
+            if value < 0.0 || value > 1.0 { continue }
+            if field == "vmvc" {
+                virtualMain = Float32(value)
+            } else if let element = UInt32(field) {
+                volumes.append((element, Float32(value)))
+            }
+        }
+        volumes.sort { $0.element < $1.element }
+        if volumes.isEmpty && virtualMain == nil { return nil }
+        return (volumes, virtualMain)
+    }
+
+    private func savePersistedVolumeStateForDevice(
+        _ uid: String, pending: Bool,
+        volumes: [(element: UInt32, volume: Float32)],
+        virtualMain: Float32?) {
+        if volumes.isEmpty && virtualMain == nil { return }
+        if !pending {
+            pendingPCMVolumeSaveLock.lock()
+            if let waiting = pendingPCMVolumeSave,
+               waiting.uid == uid {
+                pendingPCMVolumeSave = nil
+                pendingPCMVolumeSaveGeneration += 1
+            }
+            pendingPCMVolumeSaveLock.unlock()
+        }
+        var record: [String: Double] = [:]
+        for entry in volumes {
+            record[String(entry.element)] = Double(entry.volume)
+        }
+        if let virtualMain = virtualMain {
+            record["vmvc"] = Double(virtualMain)
+        }
+        let defaults: UserDefaults = UserDefaults.standard
+        defaults.set(record,
+                     forKey: volumeStateKey(uid, pending: pending))
+        // Keep the representative scalar in step for the
+        // paths (and older builds) that read only it.
+        if let representative =
+            representativeVolume(volumes, virtualMain) {
+            defaults.set(Double(representative),
+                         forKey: volumeKey(uid, pending: pending))
+        }
     }
 
     // Coalesced save for deliberate PCM volume changes
@@ -422,7 +538,9 @@ final class PassthroughEngine {
     // debounced. Flushed synchronously on stop / start so
     // a transition or quit cannot lose the last value.
     private var pendingPCMVolumeSave:
-        (uid: String, volume: Float32)?
+        (uid: String, volume: Float32,
+         volumes: [(element: UInt32, volume: Float32)],
+         virtualMain: Float32?)?
     private var pendingPCMVolumeSaveGeneration: Int = 0
     // The listener/scheduler run on the engine queue while
     // flush (stop/startTap) can arrive from the main
@@ -431,9 +549,13 @@ final class PassthroughEngine {
     private let pendingPCMVolumeSaveLock = NSLock()
 
     private func schedulePersistedPCMVolumeSave(
-        uid: String, volume: Float32) {
+        uid: String, volume: Float32,
+        volumes: [(element: UInt32, volume: Float32)] = [],
+        virtualMain: Float32? = nil) {
         pendingPCMVolumeSaveLock.lock()
-        pendingPCMVolumeSave = (uid: uid, volume: volume)
+        pendingPCMVolumeSave = (uid: uid, volume: volume,
+                                volumes: volumes,
+                                virtualMain: virtualMain)
         pendingPCMVolumeSaveGeneration += 1
         let generation: Int = pendingPCMVolumeSaveGeneration
         pendingPCMVolumeSaveLock.unlock()
@@ -456,9 +578,17 @@ final class PassthroughEngine {
         pendingPCMVolumeSaveGeneration += 1
         pendingPCMVolumeSaveLock.unlock()
         guard let waiting = waiting else { return }
-        UserDefaults.standard.set(
-            Double(waiting.volume),
-            forKey: volumeKey(waiting.uid, pending: false))
+        if waiting.volumes.isEmpty
+            && waiting.virtualMain == nil {
+            UserDefaults.standard.set(
+                Double(waiting.volume),
+                forKey: volumeKey(waiting.uid, pending: false))
+        } else {
+            savePersistedVolumeStateForDevice(
+                waiting.uid, pending: false,
+                volumes: waiting.volumes,
+                virtualMain: waiting.virtualMain)
+        }
     }
 
     private func clearPersistedVolumeForDevice(
@@ -474,6 +604,225 @@ final class PassthroughEngine {
                 defaults.removeObject(forKey: storedKey)
             }
         }
+        let statePrefix: String = pending
+            ? "lilin.pendingVolumeRestoreState."
+            : "lilin.pcmVolumeState."
+        for storedKey in all.keys {
+            if !storedKey.hasPrefix(statePrefix) { continue }
+            let storedUID: String =
+                String(storedKey.dropFirst(statePrefix.count))
+            if stableVolumeIdentity(storedUID) == identity {
+                defaults.removeObject(forKey: storedKey)
+            }
+        }
+    }
+
+    // Obligation ledger / baseline (state-design stage 2,
+    // v0.4.77). The .sleep teardown deliberately does not
+    // restore the nominal rate or physical format, so the
+    // values to restore are persisted per device (stable
+    // identity, USB location segment removed) at the
+    // first DoP acquisition and kept until a complete
+    // normal restore verifies. Without this, a wake PCM
+    // build ran at the carrier rate and the next DoP
+    // entry captured 352.8 kHz as its "prior rate", so
+    // the drift became permanent. A carrier rate is
+    // never recorded as a baseline: with no ledger and
+    // the device already at a carrier, the baseline is
+    // inferred only from a non-carrier rate observed
+    // during PCM playback on this device in this launch,
+    // otherwise recording is deferred until a non-carrier
+    // acquisition. PCM volume target and the default-
+    // output owner are recorded alongside; the pending
+    // volume restore above remains the volume obligation
+    // itself.
+    private struct DeviceBaseline {
+        var rate: Double
+        var format: AudioStreamBasicDescription?
+        var pcmVolume: Float32?
+        // Full per-element state (v0.4.82), so discharging
+        // the ledger restores the balance, not a flattened
+        // representative level.
+        var pcmVolumes: [(element: UInt32, volume: Float32)] = []
+        var pcmVirtualMain: Float32?
+        var defaultOutputUID: String?
+    }
+
+    private func baselineKey(_ uid: String, _ field: String)
+        -> String {
+        return "lilin.baseline."
+            + stableVolumeIdentity(uid) + "." + field
+    }
+
+    private func loadBaseline(_ uid: String) -> DeviceBaseline? {
+        let d = UserDefaults.standard
+        guard d.object(forKey: baselineKey(uid, "rate")) != nil
+        else { return nil }
+        let rate = d.double(forKey: baselineKey(uid, "rate"))
+        guard rate > 0, !isDoPCarrierRate(rate) else {
+            // A carrier-rate ledger can only be corrupt or
+            // from a future format change; never honor it
+            // as the rate to restore to.
+            lilinLog("baseline: ignoring invalid stored baseline rate \(rate)Hz for uid=\(uid)")
+            return nil
+        }
+        var format: AudioStreamBasicDescription? = nil
+        if d.object(forKey: baselineKey(uid, "formatID")) != nil {
+            var f = AudioStreamBasicDescription()
+            f.mSampleRate = rate
+            f.mFormatID = UInt32(
+                d.integer(forKey: baselineKey(uid, "formatID")))
+            f.mFormatFlags = UInt32(
+                d.integer(forKey: baselineKey(uid, "formatFlags")))
+            f.mBytesPerPacket = UInt32(
+                d.integer(forKey: baselineKey(uid, "bytesPerPacket")))
+            f.mFramesPerPacket = UInt32(
+                d.integer(forKey: baselineKey(uid, "framesPerPacket")))
+            f.mBytesPerFrame = UInt32(
+                d.integer(forKey: baselineKey(uid, "bytesPerFrame")))
+            f.mChannelsPerFrame = UInt32(
+                d.integer(forKey: baselineKey(uid, "channelsPerFrame")))
+            f.mBitsPerChannel = UInt32(
+                d.integer(forKey: baselineKey(uid, "bitsPerChannel")))
+            f.mReserved = 0
+            format = f
+        }
+        var pcmVolume: Float32? = nil
+        if d.object(forKey: baselineKey(uid, "pcmVolume")) != nil {
+            let v = d.double(forKey: baselineKey(uid, "pcmVolume"))
+            if v >= 0, v <= 1 { pcmVolume = Float32(v) }
+        }
+        var pcmVolumes: [(element: UInt32, volume: Float32)] = []
+        let elementPrefix: String =
+            baselineKey(uid, "pcmVolumeElement.")
+        for (key, raw) in d.dictionaryRepresentation() {
+            if !key.hasPrefix(elementPrefix) { continue }
+            let field: String =
+                String(key.dropFirst(elementPrefix.count))
+            guard let element = UInt32(field),
+                  let number = raw as? NSNumber else { continue }
+            let v: Double = number.doubleValue
+            if v >= 0, v <= 1 {
+                pcmVolumes.append((element, Float32(v)))
+            }
+        }
+        pcmVolumes.sort { $0.element < $1.element }
+        var pcmVirtualMain: Float32? = nil
+        if d.object(forKey: baselineKey(uid, "pcmVirtualMainVolume")) != nil {
+            let v = d.double(
+                forKey: baselineKey(uid, "pcmVirtualMainVolume"))
+            if v >= 0, v <= 1 { pcmVirtualMain = Float32(v) }
+        }
+        let defaultUID = d.string(
+            forKey: baselineKey(uid, "defaultOutputUID"))
+        return DeviceBaseline(rate: rate, format: format,
+                              pcmVolume: pcmVolume,
+                              pcmVolumes: pcmVolumes,
+                              pcmVirtualMain: pcmVirtualMain,
+                              defaultOutputUID: defaultUID)
+    }
+
+    private func saveBaseline(_ uid: String,
+                              _ baseline: DeviceBaseline) {
+        let d = UserDefaults.standard
+        d.set(baseline.rate, forKey: baselineKey(uid, "rate"))
+        if let f = baseline.format {
+            d.set(Int(f.mFormatID),
+                  forKey: baselineKey(uid, "formatID"))
+            d.set(Int(f.mFormatFlags),
+                  forKey: baselineKey(uid, "formatFlags"))
+            d.set(Int(f.mBytesPerPacket),
+                  forKey: baselineKey(uid, "bytesPerPacket"))
+            d.set(Int(f.mFramesPerPacket),
+                  forKey: baselineKey(uid, "framesPerPacket"))
+            d.set(Int(f.mBytesPerFrame),
+                  forKey: baselineKey(uid, "bytesPerFrame"))
+            d.set(Int(f.mChannelsPerFrame),
+                  forKey: baselineKey(uid, "channelsPerFrame"))
+            d.set(Int(f.mBitsPerChannel),
+                  forKey: baselineKey(uid, "bitsPerChannel"))
+        } else {
+            for field in ["formatID", "formatFlags",
+                          "bytesPerPacket", "framesPerPacket",
+                          "bytesPerFrame", "channelsPerFrame",
+                          "bitsPerChannel"] {
+                d.removeObject(forKey: baselineKey(uid, field))
+            }
+        }
+        if let v = baseline.pcmVolume {
+            d.set(Double(v), forKey: baselineKey(uid, "pcmVolume"))
+        } else {
+            d.removeObject(forKey: baselineKey(uid, "pcmVolume"))
+        }
+        let elementPrefix: String =
+            baselineKey(uid, "pcmVolumeElement.")
+        for key in d.dictionaryRepresentation().keys {
+            if key.hasPrefix(elementPrefix) {
+                d.removeObject(forKey: key)
+            }
+        }
+        for entry in baseline.pcmVolumes {
+            d.set(Double(entry.volume),
+                  forKey: elementPrefix + String(entry.element))
+        }
+        if let v = baseline.pcmVirtualMain {
+            d.set(Double(v),
+                  forKey: baselineKey(uid, "pcmVirtualMainVolume"))
+        } else {
+            d.removeObject(
+                forKey: baselineKey(uid, "pcmVirtualMainVolume"))
+        }
+        if let owner = baseline.defaultOutputUID {
+            d.set(owner,
+                  forKey: baselineKey(uid, "defaultOutputUID"))
+        } else {
+            d.removeObject(
+                forKey: baselineKey(uid, "defaultOutputUID"))
+        }
+    }
+
+    private func clearBaseline(_ uid: String, reason: String) {
+        if loadBaseline(uid) == nil { return }
+        let d = UserDefaults.standard
+        for field in ["rate", "formatID", "formatFlags",
+                      "bytesPerPacket", "framesPerPacket",
+                      "bytesPerFrame", "channelsPerFrame",
+                      "bitsPerChannel", "pcmVolume",
+                      "pcmVirtualMainVolume",
+                      "defaultOutputUID"] {
+            d.removeObject(forKey: baselineKey(uid, field))
+        }
+        let elementPrefix: String =
+            baselineKey(uid, "pcmVolumeElement.")
+        for key in d.dictionaryRepresentation().keys {
+            if key.hasPrefix(elementPrefix) {
+                d.removeObject(forKey: key)
+            }
+        }
+        lilinLog("baseline: obligation cleared for uid=\(uid) (\(reason))")
+    }
+
+    // An explicit menu rate / bit-depth pick supersedes
+    // any outstanding ledger for that device: the user
+    // has just chosen the configuration themselves, so
+    // the next PCM start must not undo it by applying
+    // the baseline.
+    func clearBaselineForUserConfiguration(uid: String,
+                                           reason: String) {
+        clearBaseline(uid, reason: reason)
+    }
+
+    private func baselineFormatMatches(
+        _ current: AudioStreamBasicDescription?,
+        _ baseline: AudioStreamBasicDescription?) -> Bool {
+        guard let baseline = baseline else { return true }
+        guard let current = current else { return false }
+        return abs(current.mSampleRate - baseline.mSampleRate) < 1.0
+            && current.mFormatID == baseline.mFormatID
+            && current.mFormatFlags == baseline.mFormatFlags
+            && current.mBitsPerChannel == baseline.mBitsPerChannel
+            && current.mChannelsPerFrame
+                == baseline.mChannelsPerFrame
     }
 
     private func representativeVolume(
@@ -484,22 +833,156 @@ final class PassthroughEngine {
         return volumes[0].volume
     }
 
+    // Highest scalar across vmvc and every element. The
+    // fail-silent checks must look at this, not the
+    // representative: one channel left at maximum (or at
+    // zero) is exactly the failure shape a representative
+    // read-back cannot see (v0.4.82).
+    private func maximumVolume(
+        _ volumes: [(element: UInt32, volume: Float32)],
+        _ virtualMain: Float32?) -> Float32? {
+        var result: Float32? = virtualMain
+        for v in volumes {
+            if let current = result {
+                if v.volume > current { result = v.volume }
+            } else {
+                result = v.volume
+            }
+        }
+        return result
+    }
+
+    private func volumeStateIsZero(
+        _ volumes: [(element: UInt32, volume: Float32)],
+        _ virtualMain: Float32?) -> Bool {
+        guard let maximum = maximumVolume(volumes, virtualMain)
+        else { return false }
+        return maximum <= 0.001
+    }
+
+    // True only when EVERY target element and the vmvc read
+    // back within tolerance, and no currently exposed
+    // element is missing from the target. A single dropped
+    // channel write therefore fails verification instead
+    // of passing on the vmvc alone (the KA11 one-ear bug,
+    // v0.4.82).
+    private func volumeStateMatches(
+        currentVolumes: [(element: UInt32, volume: Float32)],
+        currentMain: Float32?,
+        targetVolumes: [(element: UInt32, volume: Float32)],
+        targetMain: Float32?) -> Bool {
+        for target in targetVolumes {
+            var readBack: Float32? = nil
+            for current in currentVolumes {
+                if current.element == target.element {
+                    readBack = current.volume
+                }
+            }
+            guard let value = readBack else { return false }
+            if abs(value - target.volume) > 0.01 { return false }
+        }
+        // Elements missing from the target are expected
+        // at the representative level, matching what
+        // applyDeviceVolume writes for them.
+        let representative: Float32 =
+            representativeVolume(targetVolumes, targetMain)
+            ?? 0.25
+        for current in currentVolumes {
+            var known: Bool = false
+            for target in targetVolumes {
+                if target.element == current.element {
+                    known = true
+                }
+            }
+            if !known
+                && abs(current.volume - representative) > 0.01 {
+                return false
+            }
+        }
+        if let targetMain = targetMain {
+            guard let currentMain = currentMain else {
+                return false
+            }
+            if abs(currentMain - targetMain) > 0.01 {
+                return false
+            }
+        }
+        return true
+    }
+
+    // Target volumes for the elements the device exposes
+    // now, taken from a captured/persisted state where it
+    // has the element and from the representative scalar
+    // where it does not (channel count changed, or a
+    // legacy scalar-only record). This is what keeps a
+    // repair from flattening a balance it knows, while
+    // still covering channels it does not.
+    private func targetVolumesForCurrent(
+        currentVolumes: [(element: UInt32, volume: Float32)],
+        stateVolumes: [(element: UInt32, volume: Float32)],
+        scalar: Float32)
+        -> [(element: UInt32, volume: Float32)] {
+        var result: [(element: UInt32, volume: Float32)] = []
+        for current in currentVolumes {
+            var value: Float32 = scalar
+            for state in stateVolumes {
+                if state.element == current.element {
+                    value = state.volume
+                }
+            }
+            result.append((current.element, value))
+        }
+        if result.isEmpty { result = stateVolumes }
+        return result
+    }
+
     // Write vmvc AND every element scalar. Either one alone may
     // be the value the HAL actually honors for a given device,
     // and the v0.4.4 log proved element-only writes do not move
-    // the KA11's effective volume promptly.
+    // the KA11's effective volume promptly. Elements the
+    // device exposes now but the target does not list (the
+    // channel count changed across a format switch, or the
+    // capture predates a channel appearing) are written at
+    // the representative level too, so no channel is left
+    // at a transition reset value. The element writes run
+    // after the vmvc write, and once more after a vmvc
+    // re-write if the first vmvc write did not stick, so
+    // the last writes on every channel are the target
+    // values themselves (v0.4.82).
     private func applyDeviceVolume(
         _ device: AudioDeviceID,
         _ volumes: [(element: UInt32, volume: Float32)],
         _ virtualMain: Float32?) {
+        let representative: Float32 =
+            representativeVolume(volumes, virtualMain) ?? 0.25
+        let completed: [(element: UInt32, volume: Float32)] =
+            targetVolumesForCurrent(
+                currentVolumes: deviceOutputVolumes(device),
+                stateVolumes: volumes, scalar: representative)
         if let virtualMain = virtualMain {
             setDeviceVirtualMainVolume(device, volume: virtualMain)
         }
-        for v in volumes {
+        for v in completed {
             setDeviceOutputVolume(device, element: v.element, volume: v.volume)
         }
         if let virtualMain = virtualMain {
-            setDeviceVirtualMainVolume(device, volume: virtualMain)
+            let readBack: Float32? =
+                deviceVirtualMainVolume(device)
+            var vmvcMatches: Bool = false
+            if let readBackValue = readBack {
+                if abs(readBackValue - virtualMain) <= 0.01 {
+                    vmvcMatches = true
+                }
+            }
+            if !vmvcMatches {
+                setDeviceVirtualMainVolume(
+                    device, volume: virtualMain)
+                for v in completed {
+                    setDeviceOutputVolume(
+                        device, element: v.element,
+                        volume: v.volume)
+                }
+            }
         }
     }
 
@@ -511,6 +994,26 @@ final class PassthroughEngine {
         var allMatch: Bool = true
         let current: [(element: UInt32, volume: Float32)] =
             deviceOutputVolumes(device)
+        // Every exposed element must match (v0.4.82): an
+        // element the target does not list could be
+        // sitting at a reset maximum (or zero) that no
+        // target read-back would show. applyDeviceVolume
+        // writes such elements at the representative
+        // level, so that is their expected value here.
+        let representative: Float32 =
+            representativeVolume(volumes, virtualMain) ?? 0.25
+        for c in current {
+            var known: Bool = false
+            for v in volumes {
+                if v.element == c.element { known = true }
+            }
+            if !known {
+                lilinLog("DoP: \(logLabel) volume element \(c.element): target=\(representative) (representative, element not in captured state) read-back=\(c.volume)")
+                if abs(c.volume - representative) > 0.01 {
+                    allMatch = false
+                }
+            }
+        }
         for v in volumes {
             var readBack: Float32 = -1
             for c in current {
@@ -556,6 +1059,12 @@ final class PassthroughEngine {
     private var safetyHoldDeviceUID: String = ""
     private var safetyWatchUntil: Date = Date.distantPast
     private var safetyWatchTargetVolume: Float32?
+    // Per-element form of the watch target (v0.4.82), so a
+    // late-reset repair restores the balance instead of
+    // flattening every channel to the representative.
+    private var safetyWatchTargetVolumes:
+        [(element: UInt32, volume: Float32)] = []
+    private var safetyWatchTargetMain: Float32?
     private var safetyRepairInProgress: Bool = false
     private var pendingRestoreMute: Bool?
     private var pendingRestoreMuteDeviceID: AudioDeviceID = 0
@@ -706,7 +1215,7 @@ final class PassthroughEngine {
         virtualMain: Float32?,
         generation: Int) {
         if generation != volumeRestoreGeneration { return }
-        if isStaircaseRunning?() == true {
+        if isTransitionWorkRunning?() == true {
             // Defer, not drop (v0.4.57): the restore
             // must land after the staircase settles;
             // the guard holds silence meanwhile.
@@ -739,29 +1248,76 @@ final class PassthroughEngine {
             representativeVolume(currentVolumes, currentMain)
         guard let targetValue = target else { return }
         guard let currentValue = current else { return }
-        if abs(currentValue - targetValue) <= 0.01 {
+        // Confirm only when EVERY channel matches
+        // (v0.4.82). The representative alone confirmed
+        // the KA11 one-ear state: vmvc read back at the
+        // target while element 2 stayed 0 after a rate
+        // change dropped its restore write.
+        if volumeStateMatches(
+            currentVolumes: currentVolumes,
+            currentMain: currentMain,
+            targetVolumes: volumes, targetMain: virtualMain) {
             clearPersistedVolumeForDevice(uid, pending: true)
-            lilinLog("DoP: delayed volume restore confirmed at \(currentValue) on device \(device); pending target cleared")
+            savePersistedVolumeStateForDevice(
+                uid, pending: false,
+                volumes: currentVolumes,
+                virtualMain: currentMain)
+            lilinLog("DoP: delayed volume restore confirmed at \(currentValue) on device \(device) (all channels verified); pending target cleared")
             restorePendingDeviceMute(device)
             clearSafetyHold(
                 reason: "delayed restore confirmed at \(currentValue)")
             return
         }
-        // Stand down only for a deliberate non-maximum,
-        // non-zero level. Zero is our own guard state
-        // (v0.4.12), not a user choice, so re-apply the
-        // target in that case instead of respecting it.
-        if currentValue > 0.001 && currentValue < 0.99 {
+        // Stand down only for a deliberate level: some
+        // channel above its target (but none at maximum
+        // the target does not call for) means the user
+        // set a new level/balance after the unverified
+        // restore. A mismatch made only of channels at
+        // or below target is a dropped restore write --
+        // re-apply below instead of respecting it. Zero
+        // everywhere is our own guard state (v0.4.12).
+        let currentMaximum: Float32 =
+            maximumVolume(currentVolumes, currentMain) ?? 0
+        let targetMaximum: Float32 =
+            maximumVolume(volumes, virtualMain) ?? 0
+        var deliberateAboveTarget: Bool = false
+        for currentEntry in currentVolumes {
+            var targetEntry: Float32 = targetValue
+            for entry in volumes {
+                if entry.element == currentEntry.element {
+                    targetEntry = entry.volume
+                }
+            }
+            if currentEntry.volume > targetEntry + 0.05
+                && currentEntry.volume < 0.99 {
+                deliberateAboveTarget = true
+            }
+        }
+        if let currentMainValue = currentMain,
+           let targetMainValue = virtualMain,
+           currentMainValue > targetMainValue + 0.05
+            && currentMainValue < 0.99 {
+            deliberateAboveTarget = true
+        }
+        let resetToMaximum: Bool =
+            currentMaximum >= 0.99 && targetMaximum < 0.99
+        if deliberateAboveTarget && !resetToMaximum
+            && !volumeStateIsZero(currentVolumes, currentMain) {
             clearPersistedVolumeForDevice(uid, pending: true)
-            savePersistedVolumeForDevice(
-                uid, pending: false, currentValue)
-            lilinLog("DoP: delayed volume restore stood down, current=\(currentValue) target=\(targetValue); respecting current level")
+            savePersistedVolumeStateForDevice(
+                uid, pending: false,
+                volumes: currentVolumes,
+                virtualMain: currentMain)
+            lilinLog("DoP: delayed volume restore stood down, current=\(currentValue) target=\(targetValue); respecting current per-channel level")
             restorePendingDeviceMute(device)
             clearSafetyHold(
                 reason: "delayed restore stands down at verified volume \(currentValue)")
             return
         }
-        if targetValue >= 0.99 { return }
+        if targetMaximum >= 0.99 && !resetToMaximum
+            && !volumeStateIsZero(currentVolumes, currentMain) {
+            return
+        }
         lilinLog("DoP: delayed volume restore re-applying target=\(targetValue) on device \(device) (current=\(currentValue))")
         // Return discarded: the target apply right below
         // is verified by deviceVolumeMatches, and the
@@ -774,6 +1330,10 @@ final class PassthroughEngine {
             device, volumes, virtualMain,
             logLabel: "delayed restore") {
             clearPersistedVolumeForDevice(uid, pending: true)
+            savePersistedVolumeStateForDevice(
+                uid, pending: false,
+                volumes: deviceOutputVolumes(device),
+                virtualMain: deviceVirtualMainVolume(device))
             restorePendingDeviceMute(device)
             clearSafetyHold(
                 reason: "delayed restore confirmed after zero-first re-apply")
@@ -839,6 +1399,14 @@ final class PassthroughEngine {
             persistedVolumeForDevice(output.uid, pending: true)
         let lastGood: Float32? =
             persistedVolumeForDevice(output.uid, pending: false)
+        let pendingState =
+            persistedVolumeStateForDevice(output.uid, pending: true)
+        let lastGoodState =
+            persistedVolumeStateForDevice(output.uid, pending: false)
+        let currentMaximum: Float32 =
+            maximumVolume(volumes, virtualMain) ?? currentValue
+        let currentIsZero: Bool =
+            volumeStateIsZero(volumes, virtualMain)
         let discontinuity: Bool =
             lastPCMObservedUID.isEmpty ||
             lastPCMObservedUID != output.uid ||
@@ -855,35 +1423,136 @@ final class PassthroughEngine {
             if pendingValue >= 0.99 { deliberateMaximum = true }
         }
         var desired: Float32? = nil
+        var desiredVolumes:
+            [(element: UInt32, volume: Float32)] = []
+        var desiredMain: Float32? = nil
         if let pendingValue = pending {
-            if pendingValue < 0.99 { desired = pendingValue }
+            if pendingValue < 0.99 {
+                desired = pendingValue
+                desiredVolumes = pendingState?.volumes ?? []
+                desiredMain = pendingState?.virtualMain
+                    ?? pendingValue
+            }
         }
-        if desired == nil && currentValue >= 0.99 && !deliberateMaximum {
+        if desired == nil && currentMaximum >= 0.99
+            && !deliberateMaximum {
             if let lastGoodValue = lastGood {
                 if lastGoodValue < 0.99 {
                     desired = lastGoodValue
-                    savePersistedVolumeForDevice(
-                        output.uid, pending: true, lastGoodValue)
-                    lilinLog("PCM safety: unknown maximum; using persisted PCM volume \(lastGoodValue) instead of maximum")
+                    desiredVolumes = lastGoodState?.volumes ?? []
+                    desiredMain = lastGoodState?.virtualMain
+                        ?? lastGoodValue
+                    savePersistedVolumeStateForDevice(
+                        output.uid, pending: true,
+                        volumes: targetVolumesForCurrent(
+                            currentVolumes: volumes,
+                            stateVolumes: desiredVolumes,
+                            scalar: lastGoodValue),
+                        virtualMain: desiredMain)
+                    lilinLog("PCM safety: unknown maximum on some channel; using persisted PCM volume \(lastGoodValue) instead of maximum")
                 }
             }
         }
-        if let desiredValue = desired {
-            // Repair when the device sits above the target, or at
-            // our own guard zero. A level between zero and the
-            // target is a deliberate quieter choice: respect it.
-            let needsRepair: Bool =
-                currentValue > desiredValue + 0.05 ||
-                currentValue <= 0.001
-            if needsRepair {
-                var repairVolumes: [(element: UInt32, volume: Float32)] = []
-                for v in volumes {
-                    repairVolumes.append((v.element, desiredValue))
+        // Dropped per-channel write with no pending record
+        // left (v0.4.82): the vmvc still reads at the last
+        // known level but a channel sits below its recorded
+        // value -- the KA11 one-ear shape, whose pending
+        // record an earlier representative-only check had
+        // already cleared. Repair to the recorded balance.
+        // A deliberate overall level change moves the vmvc
+        // too, so it does not match this signature.
+        if desired == nil, let lastGoodValue = lastGood,
+           let state = lastGoodState,
+           lastGoodValue < 0.99, !currentIsZero {
+            let stateMain: Float32 =
+                state.virtualMain ?? lastGoodValue
+            var vmvcAtRecordedLevel: Bool = false
+            if let virtualMainValue = virtualMain {
+                if abs(virtualMainValue - stateMain) <= 0.01 {
+                    vmvcAtRecordedLevel = true
                 }
+            }
+            let targetVolumes = targetVolumesForCurrent(
+                currentVolumes: volumes,
+                stateVolumes: state.volumes,
+                scalar: lastGoodValue)
+            var channelDropped: Bool = false
+            var channelAbove: Bool = false
+            for currentEntry in volumes {
+                for targetEntry in targetVolumes {
+                    if targetEntry.element != currentEntry.element {
+                        continue
+                    }
+                    if currentEntry.volume
+                        < targetEntry.volume - 0.05 {
+                        channelDropped = true
+                    }
+                    if currentEntry.volume
+                        > targetEntry.volume + 0.05 {
+                        channelAbove = true
+                    }
+                }
+            }
+            if vmvcAtRecordedLevel && channelDropped
+                && !channelAbove {
+                desired = lastGoodValue
+                desiredVolumes = state.volumes
+                desiredMain = stateMain
+                savePersistedVolumeStateForDevice(
+                    output.uid, pending: true,
+                    volumes: targetVolumes,
+                    virtualMain: desiredMain)
+                lilinLog("PCM safety: per-channel volume below recorded balance at unchanged vmvc; repairing dropped channel write to recorded state")
+            }
+        }
+        if let desiredValue = desired {
+            let repairVolumes = targetVolumesForCurrent(
+                currentVolumes: volumes,
+                stateVolumes: desiredVolumes,
+                scalar: desiredValue)
+            let repairMain: Float32 = desiredMain ?? desiredValue
+            // Repair when any channel sits above its target,
+            // at our own guard zero, or below its target
+            // while the vmvc is at the target (a dropped
+            // per-channel write). A level between zero and
+            // the target with the vmvc also below target is
+            // a deliberate quieter choice: respect it.
+            var channelAboveTarget: Bool = false
+            var channelBelowTarget: Bool = false
+            for currentEntry in volumes {
+                for targetEntry in repairVolumes {
+                    if targetEntry.element != currentEntry.element {
+                        continue
+                    }
+                    if currentEntry.volume
+                        > targetEntry.volume + 0.05 {
+                        channelAboveTarget = true
+                    }
+                    if currentEntry.volume
+                        < targetEntry.volume - 0.05 {
+                        channelBelowTarget = true
+                    }
+                }
+            }
+            var vmvcAtTarget: Bool = false
+            if let virtualMainValue = virtualMain {
+                if abs(virtualMainValue - repairMain) <= 0.01 {
+                    vmvcAtTarget = true
+                }
+            }
+            let needsRepair: Bool =
+                channelAboveTarget || currentIsZero
+                || (channelBelowTarget && vmvcAtTarget)
+                || currentMaximum >= 0.99
+                    && (maximumVolume(repairVolumes, repairMain)
+                        ?? desiredValue) < 0.99
+            if needsRepair {
                 // Watch for a late HAL reset to maximum after the
                 // repair verifies (bit-depth crossing, v0.4.12).
                 safetyWatchUntil = Date().addingTimeInterval(5.0)
                 safetyWatchTargetVolume = desiredValue
+                safetyWatchTargetVolumes = repairVolumes
+                safetyWatchTargetMain = repairMain
                 rememberDeviceMuteBeforeGuardZero(output.id)
                 // Return discarded: the repair target is
                 // verified by deviceVolumeMatches below;
@@ -892,15 +1561,17 @@ final class PassthroughEngine {
                 _ = zeroDeviceVolume(
                     output.id, label: "PCM-start repair")
                 lilinLog("safety guard: PCM-start repair target=\(desiredValue) on device \(output.id) (was \(currentValue))")
-                applyDeviceVolume(output.id, repairVolumes, desiredValue)
+                applyDeviceVolume(output.id, repairVolumes, repairMain)
                 Thread.sleep(forTimeInterval: 0.05)
                 let matched: Bool = deviceVolumeMatches(
-                    output.id, repairVolumes, desiredValue,
+                    output.id, repairVolumes, repairMain,
                     logLabel: "PCM-start repair")
                 if matched {
                     clearPersistedVolumeForDevice(output.uid, pending: true)
-                    savePersistedVolumeForDevice(
-                        output.uid, pending: false, desiredValue)
+                    savePersistedVolumeStateForDevice(
+                        output.uid, pending: false,
+                        volumes: deviceOutputVolumes(output.id),
+                        virtualMain: deviceVirtualMainVolume(output.id))
                     restorePendingDeviceMute(output.id)
                     clearSafetyHold(
                         reason: "PCM-start repair verified at \(desiredValue)")
@@ -914,8 +1585,9 @@ final class PassthroughEngine {
                 // compensation desired/current. Never ramp to full
                 // into an unverified maximum. Delayed restore and
                 // the safety monitor keep working on it.
-                let after: Float32? =
-                    currentRepresentativeVolume(output.id)
+                let after: Float32? = maximumVolume(
+                    deviceOutputVolumes(output.id),
+                    deviceVirtualMainVolume(output.id))
                 pcmSafetyDesiredVolume = desiredValue
                 if let afterValue = after {
                     if afterValue <= 0.001 {
@@ -930,7 +1602,7 @@ final class PassthroughEngine {
                 volumeRestoreGeneration += 1
                 scheduleDelayedVolumeRestore(
                     device: output.id, uid: output.uid,
-                    volumes: repairVolumes, virtualMain: desiredValue,
+                    volumes: repairVolumes, virtualMain: repairMain,
                     generation: volumeRestoreGeneration)
                 setSafetyHold(
                     device: output.id, uid: output.uid,
@@ -945,7 +1617,7 @@ final class PassthroughEngine {
         } else if pending != nil {
             clearPersistedVolumeForDevice(output.uid, pending: true)
         }
-        if safetyHoldDeviceID == output.id && currentValue <= 0.001 {
+        if safetyHoldDeviceID == output.id && currentIsZero {
             // Our own guard zero with no restore target: keep
             // holding silent across the PCM start until the user
             // sets a volume or toggles mute (v0.4.12).
@@ -955,14 +1627,17 @@ final class PassthroughEngine {
             lastPCMObservedRate = rate
             return 0.0
         }
-        if currentValue >= 0.99 && !deliberateMaximum {
-            // Unknown maximum and no restore target: fail silent.
+        if currentMaximum >= 0.99 && !deliberateMaximum {
+            // Unknown maximum (on any channel) and no
+            // restore target: fail silent.
             // Zero the device, hold DSP gain at 0, and wait for
             // the user to set a volume (property listener) or
             // unmute from the menu (setMuted recovery,
             // v0.4.67). This is the never-blast invariant.
             safetyWatchUntil = Date().addingTimeInterval(5.0)
             safetyWatchTargetVolume = nil
+            safetyWatchTargetVolumes = []
+            safetyWatchTargetMain = nil
             rememberDeviceMuteBeforeGuardZero(output.id)
             // Return discarded: DSP gain is held at 0 and
             // the safety hold/monitor re-checks the volume
@@ -979,11 +1654,12 @@ final class PassthroughEngine {
         }
         // Verified volume state: a non-maximum read-back, or a
         // deliberate maximum. Ramp up into it.
-        if currentValue > 0.001 {
-            savePersistedVolumeForDevice(
-                output.uid, pending: false, currentValue)
+        if !currentIsZero {
+            savePersistedVolumeStateForDevice(
+                output.uid, pending: false,
+                volumes: volumes, virtualMain: virtualMain)
         }
-        if currentValue >= 0.99 {
+        if currentMaximum >= 0.99 {
             pcmMaximumObservedThisLaunch = true
             lilinLog("safety guard: deliberate maximum verified on \(output.name); ramp 0 -> 1")
         } else {
@@ -1010,7 +1686,7 @@ final class PassthroughEngine {
 
     private func pcmSafetyMonitorTick(generation: Int) {
         if generation != pcmSafetyGeneration { return }
-        if isStaircaseRunning?() == true {
+        if isTransitionWorkRunning?() == true {
             // Defer (v0.4.57): releasing the hold mid-staircase
             // could unmute into an unsettled route; staying
             // silent until it settles is the safe direction.
@@ -1034,16 +1710,23 @@ final class PassthroughEngine {
             return
         }
         // Release only into a verified non-maximum, non-zero
-        // level. Zero is our guard state: releasing DSP gain to
-        // unity there would make a later delayed restore land at
-        // full gain with no fade (v0.4.12).
-        if currentValue > 0.001 && currentValue < 0.99 {
+        // level on EVERY channel (v0.4.82): a representative
+        // below maximum can hide a channel still at maximum.
+        // Zero everywhere is our guard state: releasing DSP
+        // gain to unity there would make a later delayed
+        // restore land at full gain with no fade (v0.4.12).
+        let currentMaximum: Float32 =
+            maximumVolume(volumes, virtualMain) ?? currentValue
+        if !volumeStateIsZero(volumes, virtualMain)
+            && currentMaximum < 0.99 {
             lilinLog("PCM safety: device volume settled at \(currentValue) (desired \(desiredValue)); releasing DSP compensation to unity")
             pcmSafetyDesiredVolume = nil
             pcmSafetyTargetGain = 1.0
             dsp?.setPCMOutputGain(1.0)
             clearPersistedVolumeForDevice(uid, pending: true)
-            savePersistedVolumeForDevice(uid, pending: false, currentValue)
+            savePersistedVolumeStateForDevice(
+                uid, pending: false,
+                volumes: volumes, virtualMain: virtualMain)
             restorePendingDeviceMute(device)
             clearSafetyHold(
                 reason: "device volume settled at \(currentValue)")
@@ -1077,7 +1760,7 @@ final class PassthroughEngine {
         addresses.append(AudioObjectPropertyAddress(
             mSelector: virtualMainVolumeSelector,
             mScope: kAudioObjectPropertyScopeOutput, mElement: 0))
-        for element: UInt32 in [0, 1, 2] {
+        for element: UInt32 in deviceVolumeElements(deviceID) {
             addresses.append(AudioObjectPropertyAddress(
                 mSelector: kAudioDevicePropertyVolumeScalar,
                 mScope: kAudioObjectPropertyScopeOutput,
@@ -1123,7 +1806,7 @@ final class PassthroughEngine {
         // then decide, as they did when this listener queued
         // behind the old synchronous transition. Coalesced:
         // one pending re-check covers every event meanwhile.
-        if isStaircaseRunning?() == true {
+        if isTransitionWorkRunning?() == true {
             // The deferred re-check reschedules itself;
             // fresh events coalesce into it.
             if deferred || !pcmPropertyRecheckPending {
@@ -1156,6 +1839,10 @@ final class PassthroughEngine {
         let virtualMain: Float32? = deviceVirtualMainVolume(deviceID)
         let current: Float32? = representativeVolume(volumes, virtualMain)
         guard let currentValue = current else { return }
+        let currentMaximum: Float32 =
+            maximumVolume(volumes, virtualMain) ?? currentValue
+        let currentIsZero: Bool =
+            volumeStateIsZero(volumes, virtualMain)
         if freshRate > 0 && abs(freshRate - lastPCMObservedRate) > 1.0 {
             // External rate change while running: DSP gain drops
             // to zero first, then ramps only into a verified
@@ -1167,14 +1854,28 @@ final class PassthroughEngine {
             safetyWatchUntil = Date().addingTimeInterval(5.0)
             lilinLog("PCM safety: external output rate change \(oldRate) -> \(freshRate)Hz, volume=\(currentValue); DSP gain to zero, re-verifying volume")
             dsp?.setPCMOutputGain(0.0, seconds: 0.05)
-            if currentValue >= 0.99 {
+            if currentMaximum >= 0.99 {
                 let lastGood: Float32? =
                     persistedVolumeForDevice(uid, pending: false)
+                let lastGoodState =
+                    persistedVolumeStateForDevice(uid, pending: false)
                 var target: Float32? = nil
                 if let lastGoodValue = lastGood {
                     if lastGoodValue < 0.99 { target = lastGoodValue }
                 }
                 safetyWatchTargetVolume = target
+                if let targetValue = target {
+                    safetyWatchTargetVolumes =
+                        targetVolumesForCurrent(
+                            currentVolumes: volumes,
+                            stateVolumes: lastGoodState?.volumes ?? [],
+                            scalar: targetValue)
+                    safetyWatchTargetMain =
+                        lastGoodState?.virtualMain ?? targetValue
+                } else {
+                    safetyWatchTargetVolumes = []
+                    safetyWatchTargetMain = nil
+                }
                 safetyRepairInProgress = true
                 rememberDeviceMuteBeforeGuardZero(deviceID)
                 _ = zeroDeviceVolume(
@@ -1185,18 +1886,21 @@ final class PassthroughEngine {
                     pcmSafetyTargetGain = 0.0
                     pcmSafetyDeviceID = deviceID
                     pcmSafetyDeviceUID = uid
-                    savePersistedVolumeForDevice(
-                        uid, pending: true, targetValue)
-                    var repairVolumes:
-                        [(element: UInt32, volume: Float32)] = []
-                    for v in volumes {
-                        repairVolumes.append((v.element, targetValue))
-                    }
+                    let repairVolumes = targetVolumesForCurrent(
+                        currentVolumes: volumes,
+                        stateVolumes: lastGoodState?.volumes ?? [],
+                        scalar: targetValue)
+                    let repairMain: Float32 =
+                        lastGoodState?.virtualMain ?? targetValue
+                    savePersistedVolumeStateForDevice(
+                        uid, pending: true,
+                        volumes: repairVolumes,
+                        virtualMain: repairMain)
                     volumeRestoreGeneration += 1
                     scheduleDelayedVolumeRestore(
                         device: deviceID, uid: uid,
                         volumes: repairVolumes,
-                        virtualMain: targetValue,
+                        virtualMain: repairMain,
                         generation: volumeRestoreGeneration)
                     pcmSafetyGeneration += 1
                     schedulePCMSafetyMonitor(
@@ -1212,6 +1916,50 @@ final class PassthroughEngine {
                 }
                 return
             }
+            // A rate change can also drop one channel's
+            // volume write without resetting to maximum
+            // (the KA11 one-ear shape). If the vmvc is at
+            // the recorded level but a channel is below
+            // its recorded value, schedule the delayed
+            // restore to re-apply the recorded balance;
+            // the fade below is safe either way because
+            // nothing is above the recorded level.
+            if let lastGoodValue =
+                persistedVolumeForDevice(uid, pending: false),
+               let state = persistedVolumeStateForDevice(
+                uid, pending: false),
+               lastGoodValue < 0.99, !currentIsZero {
+                let stateMain: Float32 =
+                    state.virtualMain ?? lastGoodValue
+                var vmvcAtRecordedLevel: Bool = false
+                if let virtualMainValue = virtualMain {
+                    if abs(virtualMainValue - stateMain) <= 0.01 {
+                        vmvcAtRecordedLevel = true
+                    }
+                }
+                let targetVolumes = targetVolumesForCurrent(
+                    currentVolumes: volumes,
+                    stateVolumes: state.volumes,
+                    scalar: lastGoodValue)
+                if vmvcAtRecordedLevel
+                    && !volumeStateMatches(
+                        currentVolumes: volumes,
+                        currentMain: virtualMain,
+                        targetVolumes: targetVolumes,
+                        targetMain: stateMain) {
+                    lilinLog("PCM safety: external rate change left per-channel volume below recorded balance; scheduling delayed restore of recorded state")
+                    savePersistedVolumeStateForDevice(
+                        uid, pending: true,
+                        volumes: targetVolumes,
+                        virtualMain: stateMain)
+                    volumeRestoreGeneration += 1
+                    scheduleDelayedVolumeRestore(
+                        device: deviceID, uid: uid,
+                        volumes: targetVolumes,
+                        virtualMain: stateMain,
+                        generation: volumeRestoreGeneration)
+                }
+            }
             // Verified non-maximum: fade back in.
             pcmSafetyTargetGain = 1.0
             dsp?.beginPCMSafetyRamp(targetGain: 1.0)
@@ -1223,12 +1971,13 @@ final class PassthroughEngine {
         // not a user action (volume keys pass through
         // intermediate values), and is zeroed again.
         if safetyHoldDeviceID == deviceID {
-            if currentValue > 0.001 && currentValue < 0.99 {
+            if !currentIsZero && currentMaximum < 0.99 {
                 lilinLog("safety guard: user set volume \(currentValue); releasing hold, ramp DSP gain to unity")
                 pcmSafetyDesiredVolume = nil
                 pcmSafetyTargetGain = 1.0
-                savePersistedVolumeForDevice(
-                    uid, pending: false, currentValue)
+                savePersistedVolumeStateForDevice(
+                    uid, pending: false,
+                    volumes: volumes, virtualMain: virtualMain)
                 clearPersistedVolumeForDevice(uid, pending: true)
                 // User recovery (v0.4.67): do not restore
                 // the prior mute over the unmute the
@@ -1240,7 +1989,7 @@ final class PassthroughEngine {
                 dsp?.setPCMOutputGain(1.0)
                 lastPCMObservedUID = uid
                 if freshRate > 0 { lastPCMObservedRate = freshRate }
-            } else if currentValue >= 0.99 {
+            } else if currentMaximum >= 0.99 {
                 lilinLog("safety guard: volume jumped to maximum during hold; zeroing again")
                 dsp?.setPCMOutputGain(0.0, seconds: 0.05)
                 safetyRepairInProgress = true
@@ -1254,7 +2003,7 @@ final class PassthroughEngine {
         // a guarded transition, a jump to maximum above the
         // verified target is an OS/format reset, not the user.
         // Drop DSP gain, zero, repair to the target, re-verify.
-        if Date() < safetyWatchUntil && currentValue >= 0.99 {
+        if Date() < safetyWatchUntil && currentMaximum >= 0.99 {
             if let targetValue = safetyWatchTargetVolume {
                 if targetValue < 0.99 {
                     lilinLog("safety guard: late volume reset to maximum within watch window (target=\(targetValue)); DSP gain to zero, repairing")
@@ -1263,16 +2012,17 @@ final class PassthroughEngine {
                     rememberDeviceMuteBeforeGuardZero(deviceID)
                     _ = zeroDeviceVolume(
                         deviceID, label: "late maximum reset")
-                    var repairVolumes:
-                        [(element: UInt32, volume: Float32)] = []
-                    for v in volumes {
-                        repairVolumes.append((v.element, targetValue))
-                    }
+                    let repairVolumes = targetVolumesForCurrent(
+                        currentVolumes: volumes,
+                        stateVolumes: safetyWatchTargetVolumes,
+                        scalar: targetValue)
+                    let repairMain: Float32 =
+                        safetyWatchTargetMain ?? targetValue
                     applyDeviceVolume(
-                        deviceID, repairVolumes, targetValue)
+                        deviceID, repairVolumes, repairMain)
                     Thread.sleep(forTimeInterval: 0.05)
                     let matched: Bool = deviceVolumeMatches(
-                        deviceID, repairVolumes, targetValue,
+                        deviceID, repairVolumes, repairMain,
                         logLabel: "late-reset repair")
                     safetyRepairInProgress = false
                     if matched {
@@ -1284,13 +2034,15 @@ final class PassthroughEngine {
                         pcmSafetyTargetGain = 0.0
                         pcmSafetyDeviceID = deviceID
                         pcmSafetyDeviceUID = uid
-                        savePersistedVolumeForDevice(
-                            uid, pending: true, targetValue)
+                        savePersistedVolumeStateForDevice(
+                            uid, pending: true,
+                            volumes: repairVolumes,
+                            virtualMain: repairMain)
                         volumeRestoreGeneration += 1
                         scheduleDelayedVolumeRestore(
                             device: deviceID, uid: uid,
                             volumes: repairVolumes,
-                            virtualMain: targetValue,
+                            virtualMain: repairMain,
                             generation: volumeRestoreGeneration)
                         pcmSafetyGeneration += 1
                         schedulePCMSafetyMonitor(
@@ -1304,7 +2056,7 @@ final class PassthroughEngine {
             }
         }
         if pcmSafetyDesiredVolume != nil {
-            if currentValue > 0.001 && currentValue < 0.99 {
+            if !currentIsZero && currentMaximum < 0.99 {
                 pcmSafetyMonitorTick(generation: pcmSafetyGeneration)
             }
             return
@@ -1314,11 +2066,12 @@ final class PassthroughEngine {
         // Persistence is coalesced (v0.4.66); everything above
         // this point (rate-change, hold, late-reset safety
         // judgement) already ran immediately on this event.
-        if currentValue > 0.001 {
+        if !currentIsZero {
             schedulePersistedPCMVolumeSave(
-                uid: uid, volume: currentValue)
+                uid: uid, volume: currentValue,
+                volumes: volumes, virtualMain: virtualMain)
         }
-        if currentValue >= 0.99 {
+        if currentMaximum >= 0.99 {
             pcmMaximumObservedThisLaunch = true
         }
         lastPCMObservedUID = uid
@@ -1348,6 +2101,17 @@ final class PassthroughEngine {
     private var dopPeakIn: Float = 0
     private var dopFirstCallbackLogged = false
     private var dopCapFillCount = 0
+    // Last teardown audit for assertOff() (stage 1). The
+    // DoP fields above are cleared by stop(), so the
+    // device identity / restore verdict are captured here
+    // before clearing. assertOff is log-only in this
+    // stage: it never blocks sleep acknowledgement, quit,
+    // or a following build.
+    private var lastTeardownFlavor: TeardownFlavor = .normal
+    private var lastTeardownDeviceID: AudioDeviceID = 0
+    private var lastTeardownDeviceUID: String = ""
+    private var lastTeardownVolumeVerified: Bool? = nil
+    private var assertOffPendingGuardEnd = false
     private var deviceAliveListener: AudioObjectPropertyListenerBlock?
 
     // Mute (v0.4.5: available in both modes). Live state only —
@@ -1397,16 +2161,26 @@ final class PassthroughEngine {
             if safetyHoldDeviceID != 0 {
                 let device: AudioDeviceID = safetyHoldDeviceID
                 let uid: String = safetyHoldDeviceUID
+                let currentVolumes =
+                    deviceOutputVolumes(device)
+                let currentMain =
+                    deviceVirtualMainVolume(device)
                 let current: Float32? =
-                    currentRepresentativeVolume(device)
+                    representativeVolume(currentVolumes, currentMain)
                 if let currentValue = current {
-                    if currentValue < 0.99 {
-                        lilinLog("safety guard: mute toggle re-verified volume \(currentValue); releasing hold")
+                    let currentMaximum: Float32 =
+                        maximumVolume(currentVolumes, currentMain)
+                        ?? currentValue
+                    if currentMaximum < 0.99 {
+                        lilinLog("safety guard: mute toggle re-verified volume \(currentValue) (all channels below maximum); releasing hold")
                         pcmSafetyDesiredVolume = nil
                         pcmSafetyTargetGain = 1.0
-                        if currentValue > 0.001 {
-                            savePersistedVolumeForDevice(
-                                uid, pending: false, currentValue)
+                        if !volumeStateIsZero(
+                            currentVolumes, currentMain) {
+                            savePersistedVolumeStateForDevice(
+                                uid, pending: false,
+                                volumes: currentVolumes,
+                                virtualMain: currentMain)
                         }
                         clearPersistedVolumeForDevice(
                             uid, pending: true)
@@ -1466,14 +2240,28 @@ final class PassthroughEngine {
         let current: Float32? =
             representativeVolume(volumes, virtualMain)
         var target: Float32? = nil
+        var targetStateVolumes:
+            [(element: UInt32, volume: Float32)] = []
+        var targetMain: Float32? = nil
         var deliberateMaximum: Bool = false
+        let currentMaximum: Float32 =
+            maximumVolume(volumes, virtualMain) ?? 0
         if let currentValue = current {
-            if currentValue > 0.001 && currentValue < 0.99 {
+            if !volumeStateIsZero(volumes, virtualMain)
+                && currentMaximum < 0.99 {
+                // Capture the whole per-channel state
+                // (v0.4.82), not just the representative:
+                // restoring a flattened scalar after the
+                // change would erase the user's balance.
                 target = currentValue
-            } else if currentValue >= 0.99 &&
+                targetStateVolumes = volumes
+                targetMain = virtualMain
+            } else if currentMaximum >= 0.99 &&
                 pcmMaximumObservedThisLaunch &&
                 lastPCMObservedUID == uid {
                 target = currentValue
+                targetStateVolumes = volumes
+                targetMain = virtualMain
                 deliberateMaximum = true
             }
         }
@@ -1483,17 +2271,33 @@ final class PassthroughEngine {
             let lastGood: Float32? =
                 persistedVolumeForDevice(uid, pending: false)
             if let pendingValue = pending {
-                if pendingValue < 0.99 { target = pendingValue }
+                if pendingValue < 0.99 {
+                    target = pendingValue
+                    let state = persistedVolumeStateForDevice(
+                        uid, pending: true)
+                    targetStateVolumes = state?.volumes ?? []
+                    targetMain = state?.virtualMain ?? pendingValue
+                }
             }
             if target == nil {
                 if let lastGoodValue = lastGood {
-                    if lastGoodValue < 0.99 { target = lastGoodValue }
+                    if lastGoodValue < 0.99 {
+                        target = lastGoodValue
+                        let state =
+                            persistedVolumeStateForDevice(
+                                uid, pending: false)
+                        targetStateVolumes = state?.volumes ?? []
+                        targetMain = state?.virtualMain
+                            ?? lastGoodValue
+                    }
                 }
             }
         }
         lilinLog("safety guard: \(label) on \(output.name): current=\(String(describing: current)) target=\(String(describing: target)) deliberateMaximum=\(deliberateMaximum)")
         safetyWatchUntil = Date().addingTimeInterval(5.0)
         safetyWatchTargetVolume = target
+        safetyWatchTargetVolumes = targetStateVolumes
+        safetyWatchTargetMain = targetMain
         let hadVolumeControl: Bool =
             !volumes.isEmpty || virtualMain != nil
         if hadVolumeControl {
@@ -1505,8 +2309,12 @@ final class PassthroughEngine {
             lilinLog("safety guard: \(label): no volume control; change result=\(ok)")
             return ok
         }
-        // The format/rate write may have reset the volume.
-        let after: Float32? = currentRepresentativeVolume(device)
+        // The format/rate write may have reset the volume
+        // (on any channel, v0.4.82).
+        let afterVolumes = deviceOutputVolumes(device)
+        let afterMain = deviceVirtualMainVolume(device)
+        let after: Float32? =
+            maximumVolume(afterVolumes, afterMain)
         if let afterValue = after {
             if afterValue > 0.001 && !deliberateMaximum {
                 lilinLog("safety guard: \(label): volume reset to \(afterValue) by format/rate change; zeroing again")
@@ -1520,38 +2328,152 @@ final class PassthroughEngine {
                 reason: "\(label): unknown maximum, no restore target; left at zero/muted")
             return ok
         }
-        var targetVolumes: [(element: UInt32, volume: Float32)] = []
-        for v in volumes {
-            targetVolumes.append((v.element, targetValue))
-        }
-        lilinLog("safety guard: \(label): restoring volume target=\(targetValue) after change")
-        applyDeviceVolume(device, targetVolumes, targetValue)
+        // Elements are re-read after the change: the
+        // channel count may differ at the new rate/format.
+        let targetVolumes = targetVolumesForCurrent(
+            currentVolumes: deviceOutputVolumes(device),
+            stateVolumes: targetStateVolumes,
+            scalar: targetValue)
+        let restoreMain: Float32 = targetMain ?? targetValue
+        lilinLog("safety guard: \(label): restoring per-channel volume target=\(targetValue) after change")
+        applyDeviceVolume(device, targetVolumes, restoreMain)
         Thread.sleep(forTimeInterval: 0.05)
         let matched: Bool = deviceVolumeMatches(
-            device, targetVolumes, targetValue,
+            device, targetVolumes, restoreMain,
             logLabel: label + " restore")
         if matched {
             if targetValue > 0.001 && targetValue < 0.99 {
-                savePersistedVolumeForDevice(
-                    uid, pending: false, targetValue)
+                savePersistedVolumeStateForDevice(
+                    uid, pending: false,
+                    volumes: deviceOutputVolumes(device),
+                    virtualMain: deviceVirtualMainVolume(device))
             }
             clearPersistedVolumeForDevice(uid, pending: true)
             restorePendingDeviceMute(device)
             clearSafetyHold(
                 reason: "\(label) volume verified at \(targetValue)")
         } else {
-            savePersistedVolumeForDevice(
-                uid, pending: true, targetValue)
+            savePersistedVolumeStateForDevice(
+                uid, pending: true,
+                volumes: targetVolumes, virtualMain: restoreMain)
             volumeRestoreGeneration += 1
             scheduleDelayedVolumeRestore(
                 device: device, uid: uid,
-                volumes: targetVolumes, virtualMain: targetValue,
+                volumes: targetVolumes, virtualMain: restoreMain,
                 generation: volumeRestoreGeneration)
             setSafetyHold(
                 device: device, uid: uid,
                 reason: "\(label): volume restore unverified (target=\(targetValue)); device left muted")
         }
         return ok
+    }
+
+    // Discharge the baseline obligation before a PCM
+    // build (state-design stage 2, build(PCM) step 1).
+    // Called from startTapPCM after stop(), before the
+    // default-output sync and volume repair, so the PCM
+    // pipeline is built at the baseline rate instead of
+    // the carrier rate a .sleep teardown left behind.
+    // The rate/format writes go through the guarded
+    // change (zero + mute, re-zero, verified restore),
+    // because a rate/format write can reset the device
+    // volume to maximum. A non-carrier rate different
+    // from the baseline is adopted as an external
+    // configuration change (Audio MIDI Setup) rather
+    // than fought; an explicit menu pick clears the
+    // ledger before this can run. The ledger is cleared
+    // only when rate and format read back as baseline.
+    private func applyBaselineBeforePCMStart(
+        output: AudioDeviceInfo) {
+        guard var baseline = loadBaseline(output.uid) else {
+            return
+        }
+        if UserDefaults.standard.bool(
+            forKey: "lilin.wakeReconnectPending") {
+            // Countdown PCM build before a wake DoP attempt:
+            // do not add a carrier -> baseline -> carrier
+            // rate round trip right after wake. The ledger already
+            // keeps the DoP entry's prior rate at baseline
+            // and the normal DoP exit discharges it; a
+            // PCM-intent restore (no pending sequence)
+            // applies it below.
+            lilinLog("baseline: wake DoP reconnect pending; deferring ledger discharge to DoP entry/exit (baseline rate=\(baseline.rate)Hz)")
+            return
+        }
+        var currentRate: Float64 = 0
+        _ = getDeviceProperty(
+            output.id, kAudioDevicePropertyNominalSampleRate,
+            &currentRate)
+        let stream = deviceFirstOutputStream(output.id,
+                                             quiet: true)
+        var currentFormat: AudioStreamBasicDescription? = nil
+        if let stream = stream {
+            currentFormat = streamPhysicalFormat(stream,
+                                                 quiet: true)
+        }
+        if currentRate > 0, !isDoPCarrierRate(currentRate),
+           abs(currentRate - baseline.rate) > 1.0 {
+            baseline.rate = currentRate
+            baseline.format = currentFormat
+            saveBaseline(output.uid, baseline)
+            lilinLog("baseline: adopted external PCM configuration rate=\(currentRate)Hz for uid=\(output.uid); ledger updated, not fought")
+            clearBaseline(
+                output.uid,
+                reason: "external PCM configuration adopted")
+            return
+        }
+        let rateOK: Bool =
+            abs(currentRate - baseline.rate) < 1.0
+        let formatOK: Bool = baselineFormatMatches(
+            currentFormat, baseline.format)
+        if rateOK && formatOK {
+            clearBaseline(
+                output.uid,
+                reason: "PCM start found rate/format already at baseline \(baseline.rate)Hz")
+            return
+        }
+        lilinLog("baseline: applying obligation before PCM start on \(output.name): current rate=\(currentRate)Hz format=\(currentFormat.map { describeFormat($0) } ?? "unknown"), baseline rate=\(baseline.rate)Hz format=\(baseline.format.map { describeFormat($0) } ?? "unknown")")
+        let baselineRate: Double = baseline.rate
+        let baselineFormat = baseline.format
+        let ok: Bool = performGuardedDeviceChange(
+            output: output,
+            label: "baseline restore before PCM start") {
+            var changeOK: Bool = true
+            if abs(currentRate - baselineRate) > 1.0 {
+                changeOK = setDeviceNominalSampleRate(
+                    output.id, baselineRate).ok && changeOK
+            }
+            if let wanted = baselineFormat,
+               let stream = deviceFirstOutputStream(
+                   output.id, quiet: true) {
+                var restore = wanted
+                restore.mSampleRate = baselineRate
+                let back = setStreamPhysicalFormat(
+                    stream: stream, format: restore)
+                changeOK = baselineFormatMatches(back, restore)
+                    && changeOK
+            }
+            return changeOK
+        }
+        var readBackRate: Float64 = 0
+        _ = getDeviceProperty(
+            output.id, kAudioDevicePropertyNominalSampleRate,
+            &readBackRate)
+        var readBackFormat: AudioStreamBasicDescription? = nil
+        if let stream = deviceFirstOutputStream(output.id,
+                                                quiet: true) {
+            readBackFormat = streamPhysicalFormat(stream,
+                                                  quiet: true)
+        }
+        if ok, abs(readBackRate - baseline.rate) < 1.0,
+           baselineFormatMatches(readBackFormat,
+                                 baseline.format) {
+            clearBaseline(
+                output.uid,
+                reason: "rate/format restored and read back before PCM start")
+        } else {
+            lilinLog("baseline: WARNING obligation not discharged before PCM start (change ok=\(ok), read-back rate=\(readBackRate)Hz); ledger kept")
+        }
     }
 
     // Pipeline base rate. Read the tap aggregate's nominal rate live
@@ -1588,6 +2510,32 @@ final class PassthroughEngine {
     // (and any other bystander-device audio) are silent while
     // DoP plays. Prior volumes are restored exactly when the
     // guard ends (PCM running again, or stopped and settled).
+    // Restore a guard-silenced device's per-channel
+    // volume and verify every channel (v0.4.82), retrying
+    // once while the guard mute still holds: a dropped
+    // channel write here would leave the bystander
+    // one-eared after the guard ends, with no later
+    // repair path watching it.
+    private func restoreGuardDeviceVolume(
+        _ entry: GuardMutedDevice) {
+        applyDeviceVolume(entry.id, entry.priorVolumes,
+                          entry.priorVirtualMain)
+        Thread.sleep(forTimeInterval: 0.05)
+        if !deviceVolumeMatches(
+            entry.id, entry.priorVolumes,
+            entry.priorVirtualMain,
+            logLabel: "transition guard restore \(entry.name)") {
+            lilinLog("transition guard: bystander \(entry.name) volume restore unverified; re-applying per-channel state")
+            applyDeviceVolume(entry.id, entry.priorVolumes,
+                              entry.priorVirtualMain)
+            Thread.sleep(forTimeInterval: 0.05)
+            _ = deviceVolumeMatches(
+                entry.id, entry.priorVolumes,
+                entry.priorVirtualMain,
+                logLabel: "transition guard restore retry \(entry.name)")
+        }
+    }
+
     func beginTransitionGuard(exceptDeviceID: AudioDeviceID) {
         guardGeneration += 1
         if !guardActive {
@@ -1605,8 +2553,7 @@ final class PassthroughEngine {
         var kept: [GuardMutedDevice] = []
         for entry in guardMutedDevices {
             if entry.id == exceptDeviceID {
-                applyDeviceVolume(entry.id, entry.priorVolumes,
-                                  entry.priorVirtualMain)
+                restoreGuardDeviceVolume(entry)
                 setDeviceOutputMute(entry.id,
                                     muted: entry.priorMute)
                 lilinLog("transition guard: restored newly selected device \(entry.name) (id \(entry.id)) volume, mute=\(entry.priorMute)")
@@ -1626,8 +2573,12 @@ final class PassthroughEngine {
                 deviceVirtualMainVolume(device.id)
             let current: Float32? =
                 representativeVolume(volumes, virtualMain)
-            guard let currentValue = current, currentValue > 0.001 else {
-                continue // already silent (or no volume control)
+            let currentMaximum: Float32? =
+                maximumVolume(volumes, virtualMain)
+            guard let currentValue = current,
+                  let maximumValue = currentMaximum,
+                  maximumValue > 0.001 else {
+                continue // already silent on every channel
             }
             var zeroed: [(element: UInt32, volume: Float32)] = []
             for v in volumes {
@@ -1686,7 +2637,7 @@ final class PassthroughEngine {
 
     private func endTransitionGuardTick(generation: Int) {
         if generation != guardGeneration { return }
-        if isStaircaseRunning?() == true {
+        if isTransitionWorkRunning?() == true {
             // Defer (v0.4.57): bystanders stay silent until
             // the staircase settles and the OS default has
             // migrated, as when this timer was serialized
@@ -1709,14 +2660,17 @@ final class PassthroughEngine {
             // holds, then the prior mute state (v0.4.67):
             // a bystander the user had muted is restored
             // muted, never unconditionally unmuted.
-            applyDeviceVolume(entry.id, entry.priorVolumes,
-                              entry.priorVirtualMain)
+            restoreGuardDeviceVolume(entry)
             setDeviceOutputMute(entry.id,
                                 muted: entry.priorMute)
             lilinLog("transition guard: restored bystander device \(entry.name) (id \(entry.id)) volume, mute=\(entry.priorMute)")
         }
         guardMutedDevices = []
         lilinLog("transition guard: ended")
+        if assertOffPendingGuardEnd && !running && !dopActive {
+            assertOffPendingGuardEnd = false
+            assertOff(context: "transition guard ended")
+        }
     }
 
     // Mainline: the input is a Process Tap's aggregate device. System
@@ -1747,6 +2701,12 @@ final class PassthroughEngine {
 
     private func startTapPCM(output: AudioDeviceInfo) -> StartError? {
         stop(fromTransition: true)
+        // Baseline obligation (stage 2): if a .sleep
+        // teardown left this device at a DoP carrier
+        // rate/format, restore the ledger values before
+        // building PCM, so PCM and the next DoP entry see
+        // the baseline rate, not the carrier.
+        applyBaselineBeforePCMStart(output: output)
         // Re-sync the OS default output to the selected device
         // (v0.4.17): leaving DoP, hog release usually restores
         // the pre-DoP default by itself, but do not rely on it —
@@ -1864,10 +2824,58 @@ final class PassthroughEngine {
         dsdRate = chosenRate
         let carrierRate = dopCarrierRateHz(forDSDRate: chosenRate)
         lilinLog("DoP: using DSD\(chosenRate) (carrier \(Int(carrierRate))Hz) on \(output.name)")
-        var priorRate: Float64 = 0
-        _ = getDeviceProperty(output.id, kAudioDevicePropertyNominalSampleRate, &priorRate)
+        var currentRate: Float64 = 0
+        _ = getDeviceProperty(output.id, kAudioDevicePropertyNominalSampleRate, &currentRate)
+        // Baseline ledger (stage 2): the rate/format to
+        // restore on exit come from the ledger when one
+        // is outstanding (a .sleep teardown left the
+        // device at the carrier), never from the carrier
+        // rate the device happens to sit at now. With no
+        // ledger, a non-carrier current rate becomes the
+        // baseline; at a carrier rate with no ledger the
+        // baseline is inferred only from a non-carrier
+        // rate observed during PCM playback on this
+        // device in this launch, otherwise recording is
+        // deferred -- a carrier rate is never recorded.
+        var entryFormat: AudioStreamBasicDescription? = nil
+        if let entryStream = deviceFirstOutputStream(
+            output.id, quiet: true) {
+            entryFormat = streamPhysicalFormat(entryStream,
+                                               quiet: true)
+        }
+        var baseline: DeviceBaseline? = loadBaseline(output.uid)
+        var priorRate: Float64 = currentRate
+        if var existing = baseline {
+            if currentRate > 0,
+               !isDoPCarrierRate(currentRate),
+               abs(currentRate - existing.rate) > 1.0 {
+                existing.rate = currentRate
+                existing.format = entryFormat
+                baseline = existing
+                lilinLog("baseline: adopted external configuration rate=\(currentRate)Hz at DoP entry for uid=\(output.uid); ledger updated")
+            }
+            priorRate = existing.rate
+            lilinLog("baseline: ledger present for uid=\(output.uid): baseline rate=\(existing.rate)Hz format=\(existing.format.map { describeFormat($0) } ?? "unknown"), current rate=\(currentRate)Hz; prior rate kept at baseline")
+        } else if currentRate > 0,
+                  !isDoPCarrierRate(currentRate) {
+            baseline = DeviceBaseline(
+                rate: currentRate, format: entryFormat,
+                pcmVolume: nil, defaultOutputUID: output.uid)
+            lilinLog("baseline: recording first-acquisition baseline rate=\(currentRate)Hz format=\(entryFormat.map { describeFormat($0) } ?? "unknown") for uid=\(output.uid)")
+        } else if stableVolumeIdentity(lastPCMObservedUID)
+                    == stableVolumeIdentity(output.uid),
+                  lastPCMObservedRate > 0,
+                  !isDoPCarrierRate(lastPCMObservedRate) {
+            baseline = DeviceBaseline(
+                rate: lastPCMObservedRate, format: nil,
+                pcmVolume: nil, defaultOutputUID: output.uid)
+            priorRate = lastPCMObservedRate
+            lilinLog("baseline: device at carrier rate \(currentRate)Hz with no ledger; inferred baseline rate=\(lastPCMObservedRate)Hz from PCM observation this launch for uid=\(output.uid) (format unknown)")
+        } else {
+            lilinLog("baseline: WARNING device at carrier rate \(currentRate)Hz with no ledger and no PCM-observed rate; baseline recording deferred, carrier rate NOT recorded for uid=\(output.uid)")
+        }
         logSystemDefaultOutput()
-        lilinLog("DoP: entering on \(output.name) (id \(output.id)), prior rate=\(priorRate)Hz")
+        lilinLog("DoP: entering on \(output.name) (id \(output.id)), prior rate=\(priorRate)Hz (current rate=\(currentRate)Hz)")
 
         // Capture the device volume/mute NOW, before hog mode, the
         // carrier rate change and the integer physical-format
@@ -1900,8 +2908,17 @@ final class PassthroughEngine {
         let lastGood: Float32? =
             persistedVolumeForDevice(output.uid, pending: false)
         var sanityTarget: Float32? = nil
+        var sanityVolumes:
+            [(element: UInt32, volume: Float32)] = []
+        var sanityMain: Float32? = nil
         if let pendingValue = pendingTarget {
-            if pendingValue < 0.99 { sanityTarget = pendingValue }
+            if pendingValue < 0.99 {
+                sanityTarget = pendingValue
+                let state = persistedVolumeStateForDevice(
+                    output.uid, pending: true)
+                sanityVolumes = state?.volumes ?? []
+                sanityMain = state?.virtualMain ?? pendingValue
+            }
         }
         // v0.4.8: also distrust a maximum capture after a
         // reconnect/rate discontinuity, or when no deliberate
@@ -1920,6 +2937,12 @@ final class PassthroughEngine {
                 if let lastGoodValue = lastGood {
                     if lastGoodValue < 0.99 {
                         sanityTarget = lastGoodValue
+                        let state =
+                            persistedVolumeStateForDevice(
+                                output.uid, pending: false)
+                        sanityVolumes = state?.volumes ?? []
+                        sanityMain = state?.virtualMain
+                            ?? lastGoodValue
                     }
                 }
             }
@@ -1927,25 +2950,62 @@ final class PassthroughEngine {
         // A capture at zero is our own safety-guard state
         // (v0.4.12), not the user's PCM level: prefer the
         // persisted target so returning to PCM restores it.
-        if let freshValue = freshRepresentative {
-            if freshValue <= 0.001 && sanityTarget == nil {
+        if freshRepresentative != nil {
+            if volumeStateIsZero(
+                freshVolumes, freshVirtualMainVolume)
+                && sanityTarget == nil {
                 if let lastGoodValue = lastGood {
                     if lastGoodValue > 0.001 && lastGoodValue < 0.99 {
                         sanityTarget = lastGoodValue
+                        let state =
+                            persistedVolumeStateForDevice(
+                                output.uid, pending: false)
+                        sanityVolumes = state?.volumes ?? []
+                        sanityMain = state?.virtualMain
+                            ?? lastGoodValue
                     }
                 }
             }
         }
+        let freshMaximum: Float32 =
+            maximumVolume(freshVolumes, freshVirtualMainVolume)
+            ?? 0
         if let freshValue = freshRepresentative {
-            if freshValue >= 0.99 || freshValue <= 0.001 {
+            if freshMaximum >= 0.99
+                || volumeStateIsZero(
+                    freshVolumes, freshVirtualMainVolume) {
                 if let targetValue = sanityTarget {
-                    var chosenVolumes: [(element: UInt32, volume: Float32)] = []
-                    for v in freshVolumes {
-                        chosenVolumes.append((v.element, targetValue))
-                    }
-                    capturedVolumes = chosenVolumes
-                    capturedVirtualMainVolume = targetValue
-                    lilinLog("DoP: capture sanity check replaced capture \(freshValue) with persisted PCM volume \(targetValue) (pending=\(String(describing: pendingTarget)) lastGood=\(String(describing: lastGood)) priorRate=\(priorRate) discontinuity=\(discontinuity) maximumObserved=\(pcmMaximumObservedThisLaunch) stable=\(stableVolumeIdentity(output.uid)))")
+                    // Restore the recorded balance, not a
+                    // flattened scalar (v0.4.82).
+                    capturedVolumes = targetVolumesForCurrent(
+                        currentVolumes: freshVolumes,
+                        stateVolumes: sanityVolumes,
+                        scalar: targetValue)
+                    capturedVirtualMainVolume =
+                        sanityMain ?? targetValue
+                    lilinLog("DoP: capture sanity check replaced capture \(freshValue) with persisted per-channel PCM volume target=\(targetValue) (pending=\(String(describing: pendingTarget)) lastGood=\(String(describing: lastGood)) priorRate=\(priorRate) discontinuity=\(discontinuity) maximumObserved=\(pcmMaximumObservedThisLaunch) stable=\(stableVolumeIdentity(output.uid)))")
+                }
+            } else if pendingTarget != nil,
+                      let targetValue = sanityTarget {
+                // A pending restore with a channel below
+                // its recorded value is a dropped write
+                // (one-ear state): capture the recorded
+                // balance so DoP exit restores it instead
+                // of re-saving the broken state.
+                let recordedVolumes = targetVolumesForCurrent(
+                    currentVolumes: freshVolumes,
+                    stateVolumes: sanityVolumes,
+                    scalar: targetValue)
+                let recordedMain: Float32 =
+                    sanityMain ?? targetValue
+                if !volumeStateMatches(
+                    currentVolumes: freshVolumes,
+                    currentMain: freshVirtualMainVolume,
+                    targetVolumes: recordedVolumes,
+                    targetMain: recordedMain) {
+                    capturedVolumes = recordedVolumes
+                    capturedVirtualMainVolume = recordedMain
+                    lilinLog("DoP: capture sanity check replaced incomplete per-channel capture with pending recorded balance target=\(targetValue)")
                 }
             }
         }
@@ -1955,12 +3015,36 @@ final class PassthroughEngine {
             // Persist before hog/rate/format changes so quit,
             // crash, or disconnect mid-DoP still leaves a
             // restore target for the next launch.
-            savePersistedVolumeForDevice(output.uid, pending: true, chosenValue)
-            savePersistedVolumeForDevice(output.uid, pending: false, chosenValue)
+            savePersistedVolumeStateForDevice(
+                output.uid, pending: true,
+                volumes: capturedVolumes,
+                virtualMain: capturedVirtualMainVolume)
+            savePersistedVolumeStateForDevice(
+                output.uid, pending: false,
+                volumes: capturedVolumes,
+                virtualMain: capturedVirtualMainVolume)
             lilinLog("DoP: persisted PCM volume target=\(chosenValue) for device uid=\(output.uid)")
         }
         if capturedVolumes.isEmpty && capturedVirtualMainVolume == nil {
             lilinLog("DoP: WARNING could not capture device volume; PCM return will restore a safe fallback level instead of unity")
+        }
+        // Persist the ledger before hog/rate/format
+        // changes (stage 2), with the PCM volume target
+        // just captured; an existing ledger keeps its
+        // rate/format and only the volume target (and a
+        // missing default-output owner) is refreshed.
+        if var ledger = baseline {
+            if let chosenValue = chosenRepresentative {
+                ledger.pcmVolume = chosenValue
+                ledger.pcmVolumes = capturedVolumes
+                ledger.pcmVirtualMain = capturedVirtualMainVolume
+            }
+            if ledger.defaultOutputUID == nil {
+                ledger.defaultOutputUID = output.uid
+            }
+            baseline = ledger
+            saveBaseline(output.uid, ledger)
+            lilinLog("baseline: ledger saved for uid=\(output.uid): rate=\(ledger.rate)Hz pcmVolume=\(String(describing: ledger.pcmVolume)) defaultOutputUID=\(ledger.defaultOutputUID ?? "unknown")")
         }
         // Invalidate delayed retries from a previous DoP exit;
         // the pending target above supersedes them.
@@ -2029,7 +3113,7 @@ final class PassthroughEngine {
         // exit sequence.
         _ = zeroDeviceVolume(output.id, label: "DoP entry")
 
-        if abs(priorRate - carrierRate) > 1.0 {
+        if abs(currentRate - carrierRate) > 1.0 {
             let rateResult = setDeviceNominalSampleRate(output.id, carrierRate)
             guard rateResult.ok else {
                 stop(fromTransition: true)
@@ -2044,7 +3128,18 @@ final class PassthroughEngine {
         // Remember the prior physical format for stop() to restore.
         if let stream = deviceFirstOutputStream(output.id) {
             dopStreamID = stream
-            dopPriorPhysicalFormat = streamPhysicalFormat(stream)
+            let capturedFormat = streamPhysicalFormat(stream)
+            // Ledger format wins (stage 2): the format
+            // captured here after the carrier-rate write
+            // may already be the leftover integer format
+            // from a .sleep teardown.
+            if let ledgerFormat = baseline?.format {
+                var restoreFormat = ledgerFormat
+                restoreFormat.mSampleRate = priorRate
+                dopPriorPhysicalFormat = restoreFormat
+            } else {
+                dopPriorPhysicalFormat = capturedFormat
+            }
             if let set = setIntegerPhysicalFormat(stream: stream,
                                                   carrierRate: carrierRate) {
                 lilinLog("DoP: integer physical format active: \(describeFormat(set))")
@@ -2096,15 +3191,38 @@ final class PassthroughEngine {
         // device volume has been zero since hog acquisition, so
         // the entry transition cannot blast. If the pipeline
         // fails to start, stop() zeroes again before restoring.
-        if dopPriorVolumes.isEmpty && dopPriorVirtualMainVolume == nil {
+        let pinVolumes = deviceOutputVolumes(output.id)
+        let pinMain = deviceVirtualMainVolume(output.id)
+        if pinVolumes.isEmpty && pinMain == nil
+            && dopPriorVolumes.isEmpty
+            && dopPriorVirtualMainVolume == nil {
             lilinLog("DoP: WARNING no device volume control found to pin at unity")
         } else {
+            // Pin EVERY exposed channel (v0.4.82), not
+            // only the ones captured before the carrier
+            // format change: a channel appearing at the
+            // carrier format must not sit below unity and
+            // scale one side of the DSD stream.
             var unityVolumes: [(element: UInt32, volume: Float32)] = []
-            for v in dopPriorVolumes {
+            for v in pinVolumes {
                 unityVolumes.append((v.element, Float32(1.0)))
             }
+            for v in dopPriorVolumes {
+                var known: Bool = false
+                for entry in unityVolumes {
+                    if entry.element == v.element {
+                        known = true
+                    }
+                }
+                if !known {
+                    unityVolumes.append((v.element, Float32(1.0)))
+                }
+            }
             var unityMain: Float32? = nil
-            if dopPriorVirtualMainVolume != nil { unityMain = 1.0 }
+            if pinMain != nil
+                || dopPriorVirtualMainVolume != nil {
+                unityMain = 1.0
+            }
             applyDeviceVolume(output.id, unityVolumes, unityMain)
             lilinLog("safety guard: DoP entry pinning device volume to unity (hog held, stream starting at saved DoP volume \(dopVolumeDb) dB)")
         }
@@ -2456,29 +3574,42 @@ final class PassthroughEngine {
     // persisted as pending, and delayed retries plus the
     // PCM-start repair keep working on it. Capture failure
     // restores a safe 0.25, never unity.
-    private func restoreDoPDeviceVolume() {
+    @discardableResult
+    private func restoreDoPDeviceVolume() -> Bool {
         let device: AudioDeviceID = dopDeviceID
         let uid: String = dopDeviceUID
-        guard device != 0 else { return }
+        guard device != 0 else { return false }
         var volumes: [(element: UInt32, volume: Float32)] = dopPriorVolumes
         var virtualMain: Float32? = dopPriorVirtualMainVolume
         if volumes.isEmpty && virtualMain == nil {
             let fallback: Float32 = 0.25
             lilinLog("DoP: WARNING no captured volume; restoring safe fallback \(fallback) on device \(device)")
-            volumes = [(0, fallback), (1, fallback), (2, fallback)]
+            volumes = deviceOutputVolumes(device).map {
+                ($0.element, fallback)
+            }
+            if volumes.isEmpty {
+                volumes = [(0, fallback), (1, fallback),
+                           (2, fallback)]
+            }
             virtualMain = fallback
         }
         let target: Float32? = representativeVolume(volumes, virtualMain)
         if let targetValue = target {
             if !uid.isEmpty {
-                savePersistedVolumeForDevice(uid, pending: true, targetValue)
+                savePersistedVolumeStateForDevice(
+                    uid, pending: true,
+                    volumes: volumes, virtualMain: virtualMain)
             }
-            lilinLog("safety guard: DoP exit restoring PCM volume target=\(targetValue) on device \(device) uid=\(uid) (device zeroed/muted until verified)")
+            lilinLog("safety guard: DoP exit restoring per-channel PCM volume target=\(targetValue) on device \(device) uid=\(uid) (device zeroed/muted until verified)")
             safetyWatchUntil = Date().addingTimeInterval(5.0)
             if targetValue < 0.99 {
                 safetyWatchTargetVolume = targetValue
+                safetyWatchTargetVolumes = volumes
+                safetyWatchTargetMain = virtualMain
             } else {
                 safetyWatchTargetVolume = nil
+                safetyWatchTargetVolumes = []
+                safetyWatchTargetMain = nil
             }
         }
         pendingRestoreMute = dopPriorMute ?? false
@@ -2502,7 +3633,10 @@ final class PassthroughEngine {
                     clearPersistedVolumeForDevice(uid, pending: true)
                     if let targetValue = target {
                         if targetValue > 0.001 {
-                            savePersistedVolumeForDevice(uid, pending: false, targetValue)
+                            savePersistedVolumeStateForDevice(
+                                uid, pending: false,
+                                volumes: deviceOutputVolumes(device),
+                                virtualMain: deviceVirtualMainVolume(device))
                         }
                     }
                 }
@@ -2510,7 +3644,7 @@ final class PassthroughEngine {
                 restorePendingDeviceMute(device)
                 clearSafetyHold(
                     reason: "DoP exit volume verified")
-                return
+                return true
             }
         }
         lilinLog("safety guard: DoP exit volume read-back still differs from target on device \(device); device left muted, scheduling delayed retries, pending target kept")
@@ -2521,6 +3655,48 @@ final class PassthroughEngine {
             scheduleDelayedVolumeRestore(
                 device: device, uid: uid, volumes: volumes,
                 virtualMain: virtualMain, generation: generation)
+        }
+        return false
+    }
+
+    // Off post-condition check (state-design stage 1).
+    // Log-only by design in this stage: a violation is
+    // evidence for the next stage, never a reason to
+    // hold sleep, quit, or a build. Core resources and
+    // hog ownership are checked here; bystander/default
+    // restoration is only checked once the transition
+    // guard has ended (guardDeferred), because during a
+    // restart the guard deliberately still holds the
+    // bystanders silent and the default parked. The
+    // .sleep flavor likewise leaves rate/format (and, at
+    // engine level, the parked default) for the wake
+    // sequence, so those are reported, not violations.
+    func assertOff(context: String) {
+        var violations: [String] = []
+        if running { violations.append("running=true") }
+        if inputUnit != nil { violations.append("inputUnit present") }
+        if outputUnit != nil { violations.append("outputUnit present") }
+        if tapSession != nil { violations.append("tapSession present") }
+        if dopActive { violations.append("dopActive=true") }
+        if dopHogHeld { violations.append("dopHogHeld=true") }
+        var hogOwner: pid_t = -1
+        if lastTeardownDeviceID != 0 {
+            hogOwner = deviceHogOwner(lastTeardownDeviceID)
+            if hogOwner == getpid() {
+                violations.append(
+                    "hog still held by this process on device \(lastTeardownDeviceID)")
+            }
+        }
+        if let verified = lastTeardownVolumeVerified,
+           !verified {
+            violations.append(
+                "device volume restore not verified (device left muted, delayed restore pending)")
+        }
+        let guardDeferred: Bool = guardActive
+        if violations.isEmpty {
+            lilinLog("assertOff: ok (context=\(context), flavor=\(lastTeardownFlavor), device=\(lastTeardownDeviceID), hogOwner=\(hogOwner), guardDeferred=\(guardDeferred))")
+        } else {
+            lilinLog("assertOff: VIOLATION (context=\(context), flavor=\(lastTeardownFlavor), device=\(lastTeardownDeviceID), hogOwner=\(hogOwner), guardDeferred=\(guardDeferred)): \(violations.joined(separator: "; "))")
         }
     }
 
@@ -2540,7 +3716,45 @@ final class PassthroughEngine {
     // then resumes there after a brief silence. On quit the
     // wait is synchronous, since the process (and with it the
     // mute guard) is about to disappear.
-    func stop(fromTransition: Bool = false, forQuit: Bool = false) {
+    // teardownFlavor .sleep (pre-sleep descent only):
+    // stop the IO units, destroy the tap, zero/mute,
+    // release hog mode and restore the device volume --
+    // and nothing else on the DAC. In particular no
+    // nominal-rate write and no physical-format write:
+    // the device is left at the DoP carrier rate in its
+    // integer physical format, with the PCM volume
+    // restored and verified; the baseline ledger (stage
+    // 2) carries the rate/format obligation to the next
+    // build. Touching IO start or device configuration
+    // during the IOKit sleep hold overlapped the driver
+    // config change across DarkWake -> FullWake and the
+    // wake cold start then hit OSStatus 35 before
+    // coreaudiod's StartIO (coreaudiod log, 2026-12-20).
+    // Every other stop (DoP off, Lilin off, quit,
+    // disconnect, restart) uses .normal, the full
+    // fail-silent exit below, rate/format restore
+    // included.
+    func stop(fromTransition: Bool = false, forQuit: Bool = false,
+              teardownFlavor: TeardownFlavor = .normal) {
+        let minimalForSleep: Bool = teardownFlavor == .sleep
+        // Captured before the DoP exit below clears it:
+        // the device the system default must return to
+        // once this stop settles (see the restore after
+        // the exit sequence).
+        let exitedDoPDeviceID: AudioDeviceID =
+            dopActive ? dopDeviceID : 0
+        let hadPipeline: Bool =
+            running || dopActive || inputUnit != nil
+            || outputUnit != nil || tapSession != nil
+        if hadPipeline {
+            lastTeardownFlavor = teardownFlavor
+            lastTeardownDeviceID = dopActive
+                ? dopDeviceID : (outputDevice?.id ?? 0)
+            lastTeardownDeviceUID = dopActive
+                ? dopDeviceUID : (outputDevice?.uid ?? "")
+            lastTeardownVolumeVerified = nil
+            assertOffPendingGuardEnd = false
+        }
         // Land any coalesced PCM volume save before the
         // transition/quit sequence reads or rewrites it.
         flushPendingPCMVolumeSave()
@@ -2606,33 +3820,73 @@ final class PassthroughEngine {
                 // unmuting.
                 _ = zeroDeviceVolume(
                     dopDeviceID, label: "DoP exit")
-                if dopPriorRate > 0 && abs(dopPriorRate - dopCarrierRate) > 1.0 {
-                    if !setDeviceNominalSampleRate(dopDeviceID, dopPriorRate).ok {
-                        lilinLog("DoP: WARNING failed to restore device \(dopDeviceID) rate to \(dopPriorRate)Hz")
+                var rateRestoreOK: Bool = false
+                var formatRestoreOK: Bool = false
+                if minimalForSleep {
+                    // v0.4.75 minimal descent: deliberately
+                    // NO rate write and NO physical-format
+                    // write (see stop's header). The device
+                    // stays at the carrier rate / integer
+                    // format across sleep; the wake cold
+                    // start discharges the baseline ledger
+                    // (stage 2) before building PCM, and the
+                    // next DoP entry keeps the ledger rate
+                    // as its prior rate. The
+                    // volume is still zeroed/muted here and
+                    // restored + read-back-verified below,
+                    // after hog release, exactly as in the
+                    // full exit -- fail-silent is not part
+                    // of what the .sleep flavor relaxes.
+                    lilinLog("sleep teardown (.sleep): leaving device \(dopDeviceID) at carrier rate \(dopCarrierRate)Hz and its physical format untouched (no rate/format writes); hog release and verified volume restore only")
+                } else {
+                    if dopPriorRate > 0,
+                       !isDoPCarrierRate(dopPriorRate) {
+                        if abs(dopPriorRate - dopCarrierRate) > 1.0 {
+                            rateRestoreOK =
+                                setDeviceNominalSampleRate(
+                                    dopDeviceID, dopPriorRate).ok
+                            if !rateRestoreOK {
+                                lilinLog("DoP: WARNING failed to restore device \(dopDeviceID) rate to \(dopPriorRate)Hz")
+                            }
+                        } else {
+                            var readBackRate: Float64 = 0
+                            _ = getDeviceProperty(
+                                dopDeviceID,
+                                kAudioDevicePropertyNominalSampleRate,
+                                &readBackRate)
+                            rateRestoreOK =
+                                abs(readBackRate - dopPriorRate) < 1.0
+                        }
                     }
-                }
-                if dopStreamID != 0, let priorFmt = dopPriorPhysicalFormat {
-                    var restore = priorFmt
-                    if dopPriorRate > 0 { restore.mSampleRate = dopPriorRate }
-                    if setStreamPhysicalFormat(stream: dopStreamID,
-                                               format: restore) == nil {
-                        lilinLog("DoP: WARNING failed to restore physical format \(describeFormat(restore))")
+                    if dopStreamID != 0, let priorFmt = dopPriorPhysicalFormat {
+                        var restore = priorFmt
+                        if dopPriorRate > 0 { restore.mSampleRate = dopPriorRate }
+                        let back = setStreamPhysicalFormat(
+                            stream: dopStreamID, format: restore)
+                        formatRestoreOK =
+                            baselineFormatMatches(back, restore)
+                        if !formatRestoreOK {
+                            lilinLog("DoP: WARNING failed to restore physical format \(describeFormat(restore))")
+                        }
+                    } else if loadBaseline(dopDeviceUID)?.format == nil {
+                        formatRestoreOK = true
                     }
-                }
-                // The rate / physical-format restore may itself
-                // reset the volume (bit-depth crossing). The
-                // device must still be silent before hog mode
-                // is released to the system mix.
-                let afterFormat: Float32? =
-                    currentRepresentativeVolume(dopDeviceID)
-                if let afterValue = afterFormat {
-                    if afterValue > 0.001 {
-                        lilinLog("safety guard: DoP exit format restore reset volume to \(afterValue); zeroing again before hog release")
-                        _ = zeroDeviceVolume(
-                            dopDeviceID,
-                            label: "DoP exit post-format")
-                    } else {
-                        lilinLog("safety guard: DoP exit volume still zero after format restore")
+                    // The rate / physical-format restore may itself
+                    // reset the volume (bit-depth crossing). The
+                    // device must still be silent before hog mode
+                    // is released to the system mix.
+                    let afterFormat: Float32? = maximumVolume(
+                        deviceOutputVolumes(dopDeviceID),
+                        deviceVirtualMainVolume(dopDeviceID))
+                    if let afterValue = afterFormat {
+                        if afterValue > 0.001 {
+                            lilinLog("safety guard: DoP exit format restore reset volume to \(afterValue); zeroing again before hog release")
+                            _ = zeroDeviceVolume(
+                                dopDeviceID,
+                                label: "DoP exit post-format")
+                        } else {
+                            lilinLog("safety guard: DoP exit volume still zero after format restore")
+                        }
                     }
                 }
                 // Release hog mode BEFORE restoring the volume
@@ -2652,8 +3906,31 @@ final class PassthroughEngine {
                     dopHogHeld = false
                     lilinLog("safety guard: DoP exit hog released with device volume zero/muted")
                 }
-                restoreDoPDeviceVolume()
-                lilinLog("DoP: device \(dopDeviceID) restored (rate \(dopPriorRate)Hz, hog released)")
+                lastTeardownVolumeVerified =
+                    restoreDoPDeviceVolume()
+                // Ledger verdict (stage 2): .sleep keeps
+                // the obligation for the wake PCM build /
+                // next DoP entry; .normal clears it only
+                // when rate, format and volume all verified.
+                if minimalForSleep {
+                    if let ledger = loadBaseline(dopDeviceUID) {
+                        lilinLog("baseline: obligation retained across sleep for uid=\(dopDeviceUID): rate=\(ledger.rate)Hz format=\(ledger.format.map { describeFormat($0) } ?? "unknown") pcmVolume=\(String(describing: ledger.pcmVolume))")
+                    }
+                } else if loadBaseline(dopDeviceUID) != nil {
+                    if rateRestoreOK && formatRestoreOK
+                        && lastTeardownVolumeVerified == true {
+                        clearBaseline(
+                            dopDeviceUID,
+                            reason: "normal teardown restored rate/format/volume with read-back verification")
+                    } else {
+                        lilinLog("baseline: WARNING obligation kept after normal teardown (rateOK=\(rateRestoreOK) formatOK=\(formatRestoreOK) volumeVerified=\(String(describing: lastTeardownVolumeVerified))) for uid=\(dopDeviceUID)")
+                    }
+                }
+                if minimalForSleep {
+                    lilinLog("sleep minimal descent: device \(dopDeviceID) volume restored, hog released; rate/format left as-is for sleep")
+                } else {
+                    lilinLog("DoP: device \(dopDeviceID) restored (rate \(dopPriorRate)Hz, hog released)")
+                }
             }
             dopActive = false
             dopHogHeld = false
@@ -2670,6 +3947,35 @@ final class PassthroughEngine {
             dopPeakIn = 0
             dopFirstCallbackLogged = false
         }
+        // Return the system default to the DoP device
+        // before the transition guard restores the parked
+        // bystanders' volume (v0.4.79). During DoP the
+        // default is parked on the built-in speakers
+        // (hog mode) and the guard holds them at volume
+        // zero; the old staircase restored the default
+        // implicitly, because the PCM leg on the way
+        // down re-synced it to the selected device
+        // (startTapPCM). Stage 4's direct DoP -> Off
+        // has no PCM leg, so without this the guard end
+        // un-silenced the speakers while they were still
+        // the default and the system mix leaked from
+        // them after Lilin-off / quit, even though the
+        // selected output was the DAC. The device volume
+        // is already restored and read-back-verified (or
+        // left muted) above, so moving the default onto
+        // it cannot blast. Internal restarts
+        // (fromTransition) skip this: the following start
+        // re-syncs the default itself, and an extra
+        // migration would only churn it. The sleep
+        // flavor skips it too: minimal descent touches
+        // nothing beyond IO stop / tap destroy / volume
+        // restore / hog release, and the wake PCM build
+        // re-syncs the default before any sound.
+        if exitedDoPDeviceID != 0 && !fromTransition
+            && !minimalForSleep {
+            lilinLog("DoP exit: returning system default output to device \(exitedDoPDeviceID) before transition guard ends")
+            _ = setSystemDefaultOutputDevice(exitedDoPDeviceID)
+        }
         if needsGuard && !fromTransition {
             if forQuit {
                 // Hold the guard (and the process) briefly while
@@ -2680,6 +3986,20 @@ final class PassthroughEngine {
                 endTransitionGuardNow()
             } else {
                 scheduleEndTransitionGuard()
+            }
+        }
+        if hadPipeline {
+            // Stage 1 post-condition check, log-only. If
+            // the transition guard is still holding the
+            // bystanders (restart, or the 0.5 s settle
+            // window after Lilin-off / sleep descent),
+            // endTransitionGuardNow re-checks once the
+            // bystanders are restored; the core check
+            // still runs now so a held hog / live unit is
+            // recorded at the teardown itself.
+            assertOff(context: "stop teardownFlavor=\(teardownFlavor) fromTransition=\(fromTransition) forQuit=\(forQuit)")
+            if guardActive {
+                assertOffPendingGuardEnd = true
             }
         }
         onStateChange?(makeStateSnapshot())
