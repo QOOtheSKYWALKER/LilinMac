@@ -17,17 +17,32 @@ code { background: #222; padding: 2px 6px; border-radius: 4px; }
 pre { background: #1a1a1a; padding: 16px; border-radius: 8px; overflow-x: auto; }
 .accent { color: #8a7cf5; }
 a { color: #8a7cf5; }
+.lang-toggle { text-align: right; margin-bottom: 24px; }
+.lang-toggle button { background: none; border: 1px solid #444;
+  color: #aaa; padding: 4px 14px; font: inherit; cursor: pointer; }
+.lang-toggle button:first-child { border-radius: 999px 0 0 999px; }
+.lang-toggle button:last-child { border-radius: 0 999px 999px 0;
+  border-left: none; }
+.lang-toggle button[aria-pressed="true"] { background: #8a7cf5;
+  border-color: #8a7cf5; color: #fff; }
+[hidden] { display: none !important; }
 </style>
 </head>
 <body>
 <main>
+<div class="lang-toggle" role="group" aria-label="Language">
+<button type="button" id="lang-ja" aria-pressed="true">日本語</button><button type="button" id="lang-en" aria-pressed="false">English</button>
+</div>
+<div id="content-ja" lang="ja">
 <h1>Lilin<span class="accent">Mac</span></h1>
 <p class="sub">Macの音声をDSDに変換する（v0.5.1）</p>
 <p>Macで再生されるすべての音声に、ΔΣ変調による音響処理を適用する
 メニューバー常駐アプリです。DSD対応DACへはDoP（DSD over PCM）で
 出力できます。音楽アプリもブラウザも、システム全体の音が対象です。</p>
-<p>エンジンはブラウザ版プレイヤーv15／Chrome拡張機能7.4系と
-統合した共通コアを使用しています。</p>
+<p>エンジンはブラウザ版プレイヤーv17／Chrome拡張機能7.6系と
+統合した共通コアを使用しています。UIは日本語と英語に対応し、
+macOSの言語設定に従って表示されます（日本語・英語以外の
+言語設定では英語表示になります）。</p>
 <img src="assets/menu.png" alt="LilinMacのメニュー（DoP出力中）">
 <h2>特徴</h2>
 <ul>
@@ -66,8 +81,8 @@ macOS 14.2以降、Apple Silicon（M1以降）が必要です。</p>
 <pre>bash build_app.sh</pre>
 <h2>使い方</h2>
 <p>メニューバーの音符アイコンをクリックするとメニューが開きます。
-状態は「オフ → PCM → DoP」の3段で管理され、終了時の状態を
-次回起動時に復元します。</p>
+状態は「オフ / PCM / DoP」の3つで、遷移は必ずオフを経由します。
+終了時の状態を次回起動時に復元します。</p>
 <p>状態の切り替え中は「切り替え中」、スリープ復帰後の再接続試行中は
 「再接続中」と表示され、その間トグルはロックされます
 （到達先の色で表示されます）。遷移中もメニューは固まりません。</p>
@@ -81,6 +96,7 @@ macOS 14.2以降、Apple Silicon（M1以降）が必要です。</p>
 外部からの音量変更でも同様に解除されます。音量キーや外部操作で
 音量・ミュートを変えた場合、開いているメニューの表示も追従します</li>
 <li><strong>サウンド出力</strong>：デバイスとレートの選択</li>
+<li><strong>オーバーサンプリング</strong>：変調器の倍率（×64 / ×128 / ×256）</li>
 <li><strong>エキサイター</strong>：高域に倍音を付加し、音の輪郭や空気感を強調します（オフ／標準／強）</li>
 <li><strong>AGC</strong>：音量の自動調整。標準は圧縮された音源のダイナミクスを広げる方向、レベリングは曲ごとの音量差を揃える方向に働きます（オフ／標準／レベリング）</li>
 </ul>
@@ -112,6 +128,152 @@ PCM開始前に基準へ戻し、DoP入場では基準を保持します。台�
 <h2>連絡先</h2>
 <p>X: <a href="https://x.com/QOOtheSKYWALKER">@QOOtheSKYWALKER</a></p>
 <p>ライセンス：<a href="LICENSE">The Unlicense</a>（パブリックドメイン）</p>
+</div>
+<div id="content-en" lang="en" hidden>
+<h1>Lilin<span class="accent">Mac</span></h1>
+<p class="sub">Convert your Mac's audio to DSD (v0.5.1)</p>
+<p>LilinMac is a menu bar app that applies ΔΣ (delta-sigma)
+modulation processing to all audio played on your Mac. It can
+output to a DSD-capable DAC via DoP (DSD over PCM). Music apps,
+browsers — all system audio is covered.</p>
+<p>The engine shares a unified core with the browser player v17
+and the Chrome extension 7.6 series. The UI is available in
+Japanese and English and follows the macOS language setting
+(any other language setting falls back to English).</p>
+<img src="assets/menu-en.png" alt="LilinMac menu (English UI)">
+<h2>Features</h2>
+<ul>
+<li>Captures all system audio with Process Tap and processes it
+with a 5th-order ΔΣ modulator</li>
+<li>PCM output: plays the ΔΣ-processed audio to a regular device</li>
+<li>DoP output: sends the modulator bitstream as-is to a
+DSD-capable DAC (DSD64 / DSD128 / DSD256)</li>
+<li>Built-in AGC (automatic gain control) and Exciter</li>
+<li>Volume, mute, and output device selection from the menu</li>
+<li>Keyboard volume keys work during DoP output</li>
+<li>Automatic DoP reconnection after waking from sleep</li>
+</ul>
+<h2>Installation</h2>
+<h3>Using the prebuilt app</h3>
+<ol>
+<li>Download the ZIP from the
+<a href="https://github.com/QOOtheSKYWALKER/LilinMac">repository</a>
+via “Code” → “Download ZIP” and unzip it</li>
+<li>Move <code>LilinMac.app</code> to your Applications folder and open it</li>
+<li>The app is not signed or notarized, so on macOS 15 or later it
+will not open as-is. Dismiss the warning, then go to System
+Settings → “Privacy &amp; Security” and choose “Open Anyway” at
+the bottom (on macOS 14, right-click → “Open” also works)</li>
+<li>When you turn Lilin on, macOS asks for access to record your
+system audio. Choose “Allow”</li>
+</ol>
+<img src="assets/permission-dialog-en.png"
+  alt="Permission dialog on first launch (English)">
+<p>Audio is never recorded or saved. It is only processed and
+played back. macOS 14.2 or later and Apple Silicon (M1 or later)
+are required.</p>
+<p>To update, replace the old <code>LilinMac.app</code> with the one
+from the new ZIP. Because the app is ad-hoc signed, you may need
+to allow audio capture again after replacing it.</p>
+<p>The bundled app is for Apple Silicon (M1 or later). It does not
+run on Intel Macs, and Intel is not supported.</p>
+<h3>Building from source</h3>
+<p>You can build it with the Command Line Tools (Xcode is not
+required). macOS 14.2 or later and Apple Silicon (M1 or later)
+are required.</p>
+<pre>bash build_app.sh</pre>
+<h2>Usage</h2>
+<p>Click the note icon in the menu bar to open the menu. There are
+three states — Off / PCM / DoP — and every transition goes
+through Off. The state at quit is restored on the next launch.</p>
+<p>While switching, the menu shows “Switching”, and while
+reconnecting after wake it shows “Reconnecting”. The toggles are
+locked during transitions (shown in the destination color), and
+the menu stays responsive.</p>
+<ul>
+<li><strong>Lilin</strong>: turns the audio processing on/off</li>
+<li><strong>DSD Output (DoP)</strong>: DoP output to a DSD-capable
+DAC. It is shown even while Lilin is off; turning it on also
+turns Lilin on and moves to DoP. If the selected device does not
+support DoP, it is disabled with a note saying so</li>
+<li><strong>Volume / Mute</strong>: controls the modulator or the
+device, depending on the state. While muted, the volume slider
+turns grey (it still works). Moving the slider while muted
+unmutes and the slider turns purple again. During DoP mute,
+external volume changes (volume keys, Audio MIDI Setup, etc.)
+also unmute. If volume or mute is changed with the volume keys
+or other external controls, the open menu follows along</li>
+<li><strong>Sound Output</strong>: device and sample rate selection</li>
+<li><strong>Oversampling</strong>: modulator ratio (×64 / ×128 / ×256)</li>
+<li><strong>Exciter</strong>: adds harmonics in the high range,
+emphasizing detail and air (Off / Standard / Strong)</li>
+<li><strong>AGC</strong>: automatic level adjustment. Standard
+expands the dynamics of compressed sources; Leveling evens out
+level differences between tracks (Off / Standard / Leveling)</li>
+</ul>
+<h2>Notes</h2>
+<ul>
+<li>DoP output requires a DoP-capable USB DAC
+(for example, verified with the FiiO KA11, up to DSD128)</li>
+<li>When the Mac goes to sleep, LilinMac descends to the stopped
+state. During DoP it uses a minimal descent (v0.4.75): it does
+not rewrite the device rate/format and sleeps at the carrier
+rate. The rate/format to restore is kept in an obligation ledger
+(v0.4.77), restored to the baseline before the next PCM start,
+and the baseline is kept when entering DoP. In cases such as the
+device already being at the carrier rate with no ledger entry,
+the device may be left at the carrier rate (reselect the rate in
+the menu or in Audio MIDI Setup). After waking, it waits for the
+device to become ready, then tries to reconnect DoP. If the
+device was unplugged during sleep, after about 5 seconds of
+confirming its absence it moves to the system default output
+(usually the built-in speakers) in PCM, just like a disconnect
+while awake. Reconnection is tried only once; if it fails, the
+app ends in the stopped state (it does not fall back to PCM).
+If it fails with OSStatus 35, a warning is shown; in that case,
+try “Reopen App” in the menu</li>
+<li>For volume safety, output is briefly silent while switching</li>
+</ul>
+<h2>Changelog</h2>
+<p>Changes for each version are listed in
+<a href="CHANGELOG.md">CHANGELOG.md</a> (in Japanese).</p>
+<h2>Contact</h2>
+<p>X: <a href="https://x.com/QOOtheSKYWALKER">@QOOtheSKYWALKER</a></p>
+<p>License: <a href="LICENSE">The Unlicense</a> (public domain)</p>
+</div>
 </main>
+<script>
+(function () {
+  var titles = {
+    ja: "LilinMac — Macの音声をDSDに変換する",
+    en: "LilinMac — Convert your Mac's audio to DSD"
+  };
+  function apply(lang) {
+    document.documentElement.lang = lang;
+    document.title = titles[lang];
+    document.getElementById("content-ja").hidden = lang !== "ja";
+    document.getElementById("content-en").hidden = lang !== "en";
+    document.getElementById("lang-ja")
+      .setAttribute("aria-pressed", lang === "ja" ? "true" : "false");
+    document.getElementById("lang-en")
+      .setAttribute("aria-pressed", lang === "en" ? "true" : "false");
+  }
+  function choose(lang) {
+    apply(lang);
+    try { localStorage.setItem("lilinmac-lang", lang); } catch (e) {}
+  }
+  document.getElementById("lang-ja")
+    .addEventListener("click", function () { choose("ja"); });
+  document.getElementById("lang-en")
+    .addEventListener("click", function () { choose("en"); });
+  var lang = null;
+  try { lang = localStorage.getItem("lilinmac-lang"); } catch (e) {}
+  if (lang !== "ja" && lang !== "en") {
+    lang = (navigator.language || "").toLowerCase().indexOf("ja") === 0
+      ? "ja" : "en";
+  }
+  apply(lang);
+})();
+</script>
 </body>
 </html>
